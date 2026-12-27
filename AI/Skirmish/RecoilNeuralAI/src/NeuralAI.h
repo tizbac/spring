@@ -25,6 +25,8 @@ private:
 	bool LoadMeta(const std::string& text);
 	bool InitOnnxRuntime(const std::string& modelBytes);
 	std::string ReadGameFile(const std::string& path) const;
+	static std::string ReadDiskFile(const std::string& path);
+	static std::string DeriveMetaPath(const std::string& modelPath);
 	std::string GetOption(const char* key, const char* def) const;
 	float GetOptionFloat(const char* key, float def) const;
 	bool GetOptionBool(const char* key, bool def) const;

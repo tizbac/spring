@@ -217,3 +217,8 @@ If ONNX Runtime is in a custom location, pass
 The AI exposes `modelpath`, `metapath`, `decisioninterval`, `maxunits` and
 `debug` in `AIOptions.lua`. Select `RecoilNeuralAI` version `0.1` in the start
 script/team AI options.
+
+For quick local testing without packing the model into the game files, set
+`RECOIL_NEURAL_ONNX=/path/to/model.onnx` (or `RECOIL_NEURAL_MODEL`). Metadata
+defaults to the sibling `model_meta.txt` (`model.onnx` -> `model_meta.txt`) and
+can be overridden with `RECOIL_NEURAL_META=/path/to/model_meta.txt`.

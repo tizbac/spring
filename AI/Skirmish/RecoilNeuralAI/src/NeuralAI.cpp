@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <sstream>
 #include <unordered_set>
@@ -97,6 +98,33 @@ std::string CNeuralAI::ReadGameFile(const std::string& path) const
 	if (!cb->File_getContent(aiId, path.c_str(), buffer.data(), size))
 		return {};
 	return buffer;
+}
+
+std::string CNeuralAI::ReadDiskFile(const std::string& path)
+{
+	std::ifstream file(path, std::ios::in | std::ios::binary | std::ios::ate);
+	if (!file.is_open())
+		return {};
+
+	const std::streamoff size = file.tellg();
+	if (size <= 0)
+		return {};
+	file.seekg(0, std::ios::beg);
+
+	std::string buffer;
+	buffer.resize(static_cast<size_t>(size));
+	if (!file.read(buffer.data(), size))
+		return {};
+	return buffer;
+}
+
+std::string CNeuralAI::DeriveMetaPath(const std::string& modelPath)
+{
+	constexpr const char* ext = ".onnx";
+	const size_t pos = modelPath.size() >= 5 && modelPath.compare(modelPath.size() - 5, 5, ext) == 0
+		? modelPath.size() - 5
+		: modelPath.size();
+	return modelPath.substr(0, pos) + "_meta.txt";
 }
 
 bool CNeuralAI::LoadMeta(const std::string& text)
@@ -224,15 +252,40 @@ bool CNeuralAI::Init()
 	maxUnits = std::max(1, static_cast<int>(GetOptionFloat("maxunits", 256.0f)));
 	debug = GetOptionBool("debug", false);
 
-	const std::string modelBytes = ReadGameFile(modelPath);
-	const std::string metaText = ReadGameFile(metaPath);
+	// Quick-testing override: load the ONNX model and metadata from host files
+	// when RECOIL_NEURAL_ONNX (or RECOIL_NEURAL_MODEL) is set. The metadata path
+	// can be overridden with RECOIL_NEURAL_META, otherwise the sibling
+	// "<model>_meta.txt" (model.onnx -> model_meta.txt) is used.
+	const char* envModel = std::getenv("RECOIL_NEURAL_ONNX");
+	if (envModel == nullptr || envModel[0] == '\0')
+		envModel = std::getenv("RECOIL_NEURAL_MODEL");
+
+	std::string modelBytes;
+	std::string metaText;
+	std::string modelSource;
+	std::string metaSource;
+
+	if (envModel != nullptr && envModel[0] != '\0') {
+		modelPath = envModel;
+		const char* envMeta = std::getenv("RECOIL_NEURAL_META");
+		metaPath = (envMeta != nullptr && envMeta[0] != '\0') ? std::string(envMeta) : DeriveMetaPath(modelPath);
+		modelBytes = ReadDiskFile(modelPath);
+		metaText = ReadDiskFile(metaPath);
+		modelSource = "file (env)";
+		metaSource = "file (env)";
+	} else {
+		modelBytes = ReadGameFile(modelPath);
+		metaText = ReadGameFile(metaPath);
+		modelSource = "game VFS";
+		metaSource = "game VFS";
+	}
 
 	if (modelBytes.empty()) {
-		Log("[RecoilNeuralAI] model not found in game files: " + modelPath);
+		Log("[RecoilNeuralAI] model not found (" + modelSource + "): " + modelPath);
 		return false;
 	}
 	if (metaText.empty()) {
-		Log("[RecoilNeuralAI] metadata not found in game files: " + metaPath);
+		Log("[RecoilNeuralAI] metadata not found (" + metaSource + "): " + metaPath);
 		return false;
 	}
 	if (!LoadMeta(metaText)) {
@@ -266,7 +319,7 @@ bool CNeuralAI::Init()
 	}
 
 	ready = true;
-	Log("[RecoilNeuralAI] loaded model and metadata from game files");
+	Log("[RecoilNeuralAI] loaded model and metadata (" + modelSource + "): " + modelPath + " + " + metaPath);
 	if (debug) {
 		Log("[RecoilNeuralAI] units=" + std::to_string(unitVocab.size()) +
 			" commands=" + std::to_string(commandVocab.size()) +
