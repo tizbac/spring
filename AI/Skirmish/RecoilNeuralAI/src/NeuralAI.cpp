@@ -195,6 +195,14 @@ bool CNeuralAI::LoadMeta(const std::string& text)
 	if (unitVocab.empty() || commandVocab.empty() || unitFeatureDim <= 0 || globalFeatureDim <= 0)
 		return false;
 
+	// Build the build-command name -> Techa unit-def id map from the token
+	// vocabulary and the token -> unit-id table emitted by export_onnx.py.
+	for (const auto& entry: unitVocab) {
+		const int tokenIdx = entry.second;
+		if (tokenIdx >= 0 && tokenIdx < static_cast<int>(tokenToUnitId.size()) && tokenToUnitId[tokenIdx] >= 0)
+			unitDictionary[entry.first] = tokenToUnitId[tokenIdx];
+	}
+
 	for (auto& entry: unitStatic) {
 		// nothing to do; validates values are finite
 		for (float v: entry.second) {
