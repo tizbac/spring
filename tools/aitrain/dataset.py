@@ -133,6 +133,7 @@ class SampleIndex:
     num_units: int
     num_commands: int
     command_tokens: Tuple[str, ...] = ()
+    seq_index: int = 0
 
 
 def load_game_meta(game_dir: Path) -> GameMeta:
@@ -254,6 +255,7 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
 
             pos = 16
             while pos < file_size:
+                seq_index = len(indices)
                 frame, num_units, num_commands = struct.unpack_from("<iII", data, pos)
                 units_end = pos + SAMPLE_HEADER_SIZE + int(num_units) * UNIT_DTYPE.itemsize
                 if units_end > file_size:
@@ -273,6 +275,7 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
                         num_units=int(num_units),
                         num_commands=int(num_commands),
                         command_tokens=tokens,
+                        seq_index=seq_index,
                     )
                 )
 

@@ -9,6 +9,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import random
@@ -163,6 +164,8 @@ class ReplayCommandDataset(Dataset):
         command_vocab: Sequence[str],
         max_units: int,
         max_commands: int,
+        history_steps: int = 0,
+        all_samples: Optional[Sequence[SampleIndex]] = None,
     ):
         self.samples = list(samples)
         self.unit_vocab = unit_vocab
@@ -170,8 +173,18 @@ class ReplayCommandDataset(Dataset):
         self.command_to_id = {token: i for i, token in enumerate(self.command_vocab)}
         self.max_units = max_units
         self.max_commands = max_commands
+        self.history_steps = max(0, int(history_steps))
 
         self._game_table_cache: Dict[Path, Tuple[np.ndarray, np.ndarray, int]] = {}
+        self._sequence_lookup: Dict[Path, Dict[int, SampleIndex]] = {}
+        self._command_sequences: Dict[Path, List[int]] = {}
+        source = all_samples if all_samples is not None else samples
+        for sample in source:
+            self._sequence_lookup.setdefault(sample.path, {})[sample.seq_index] = sample
+            if sample.num_commands > 0:
+                self._command_sequences.setdefault(sample.path, []).append(sample.seq_index)
+        for seqs in self._command_sequences.values():
+            seqs.sort()
 
     def _game_table(self, game: GameMeta) -> Tuple[np.ndarray, np.ndarray, int]:
         cached = self._game_table_cache.get(game.game_dir)
@@ -243,7 +256,7 @@ class ReplayCommandDataset(Dataset):
                 target_xy[slot, 1] = _clamp(tz / map_h, 0.0, 1.0)
                 target_xy_valid[slot] = True
 
-        return {
+        result = {
             "unit_def_ids": torch.from_numpy(unit_def_ids),
             "unit_features": torch.from_numpy(unit_features),
             "global_features": torch.from_numpy(global_features),
@@ -253,6 +266,64 @@ class ReplayCommandDataset(Dataset):
             "target_unit_index": torch.from_numpy(target_unit_index),
             "target_unit_valid": torch.from_numpy(target_unit_valid),
         }
+
+        if self.history_steps > 0:
+            H = self.history_steps
+            hist_ids = np.zeros((H, self.max_units), dtype=np.int64)
+            hist_feats = np.zeros((H, self.max_units, UNIT_FEATURE_DIM), dtype=np.float32)
+            hist_mask = np.zeros((H, self.max_units), dtype=bool)
+            hist_glob = np.zeros((H, GLOBAL_FEATURE_DIM), dtype=np.float32)
+            hist_actions = np.zeros(H, dtype=np.int64)
+            hist_xy = np.zeros((H, 2), dtype=np.float32)
+            hist_valid = np.zeros(H, dtype=bool)
+
+            lookup = self._sequence_lookup.get(sample_index.path, {})
+            command_seqs = self._command_sequences.get(sample_index.path, [])
+            cmd_pos = bisect.bisect_left(command_seqs, sample_index.seq_index) - 1
+            prev_command_seqs = command_seqs[max(0, cmd_pos - H + 1):cmd_pos + 1] if cmd_pos >= 0 else []
+            first_slot = H - len(prev_command_seqs)
+
+            for i, prev_seq in enumerate(prev_command_seqs):
+                slot = first_slot + i
+                prev_idx = lookup.get(prev_seq)
+                if prev_idx is None:
+                    continue
+                prev_raw = read_sample(prev_idx)
+                prev_game = prev_idx.game
+                prev_units = _priority_sort_units(prev_raw["units"], self.max_units)
+                prev_n = len(prev_units)
+                if prev_n > 0:
+                    prev_vocab, prev_static, prev_max_def = self._game_table(prev_game)
+                    prev_def_ids = prev_units["unit_def_id"].astype(np.int64)
+                    prev_safe = np.clip(prev_def_ids, 0, prev_max_def)
+                    hist_ids[slot, :prev_n] = prev_vocab[prev_safe]
+                    hist_feats[slot, :prev_n] = build_unit_features(prev_units, prev_game, prev_static)
+                    hist_mask[slot, :prev_n] = True
+                hist_glob[slot] = build_global_features(prev_raw["resources"], prev_game)
+                if prev_idx.command_tokens:
+                    token = prev_idx.command_tokens[0]
+                    hist_actions[slot] = self.command_to_id.get(token, 0)
+                    if prev_raw["commands"]:
+                        cmd = prev_raw["commands"][0]
+                        if int(cmd["target_unit_id"]) < 0 and int(cmd["num_params"]) >= 3:
+                            tx, _ty, tz = cmd["target_pos"]
+                            pw = max(prev_game.map_width, 1.0)
+                            ph = max(prev_game.map_height, 1.0)
+                            hist_xy[slot, 0] = _clamp(tx / pw, 0.0, 1.0)
+                            hist_xy[slot, 1] = _clamp(tz / ph, 0.0, 1.0)
+                hist_valid[slot] = True
+
+            result.update({
+                "history_unit_def_ids": torch.from_numpy(hist_ids),
+                "history_unit_features": torch.from_numpy(hist_feats),
+                "history_unit_mask": torch.from_numpy(hist_mask),
+                "history_global_features": torch.from_numpy(hist_glob),
+                "history_action_classes": torch.from_numpy(hist_actions),
+                "history_action_xy": torch.from_numpy(hist_xy),
+                "history_valid": torch.from_numpy(hist_valid),
+            })
+
+        return result
 
 
 def collate_samples(batch: List[dict]) -> dict:
@@ -275,7 +346,7 @@ def collate_samples(batch: List[dict]) -> dict:
     def stack(key: str, dtype: torch.dtype) -> torch.Tensor:
         return torch.stack([item[key].to(dtype) for item in batch], dim=0)
 
-    return {
+    result = {
         "unit_def_ids": unit_def_ids,
         "unit_features": unit_features,
         "unit_mask": unit_mask,
@@ -286,6 +357,18 @@ def collate_samples(batch: List[dict]) -> dict:
         "target_unit_index": stack("target_unit_index", torch.long),
         "target_unit_valid": stack("target_unit_valid", torch.bool),
     }
+
+    if "history_unit_def_ids" in batch[0]:
+        result.update({
+            "history_unit_def_ids": stack("history_unit_def_ids", torch.long),
+            "history_unit_features": stack("history_unit_features", torch.float32),
+            "history_unit_mask": stack("history_unit_mask", torch.bool),
+            "history_global_features": stack("history_global_features", torch.float32),
+            "history_action_classes": stack("history_action_classes", torch.long),
+            "history_action_xy": stack("history_action_xy", torch.float32),
+            "history_valid": stack("history_valid", torch.bool),
+        })
+    return result
 
 
 def split_samples(samples: Sequence[SampleIndex], val_fraction: float, seed: int) -> Tuple[List[SampleIndex], List[SampleIndex]]:
@@ -402,12 +485,23 @@ def run_epoch(model, loader, optimizer, device, args, command_weights, train: bo
 
         batch = move_batch(batch, device)
         with torch.set_grad_enabled(train):
+            history_keys = (
+                "history_unit_def_ids",
+                "history_unit_features",
+                "history_unit_mask",
+                "history_global_features",
+                "history_action_classes",
+                "history_action_xy",
+                "history_valid",
+            )
+            history_kwargs = {key: batch[key] for key in history_keys if key in batch}
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                 outputs = model(
                     batch["unit_def_ids"],
                     batch["unit_features"],
                     batch["unit_mask"],
                     batch["global_features"],
+                    **history_kwargs,
                 )
                 loss, cmd_loss, xy_loss, unit_loss = compute_losses(outputs, batch, args, command_weights)
 
@@ -482,6 +576,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--max-units", type=int, default=256)
     parser.add_argument("--max-commands", type=int, default=4)
+    parser.add_argument("--history", type=int, default=4,
+                        help="Number of previous decision states/commands fed as history (0 = stateless; default: 4)")
     parser.add_argument("--d-model", type=int, default=128)
     parser.add_argument("--nhead", type=int, default=4)
     parser.add_argument("--encoder-layers", type=int, default=4)
@@ -621,6 +717,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ckpt_config = resume_ckpt.get("model_config", {})
             if "max_commands" in ckpt_config:
                 args.max_commands = int(ckpt_config["max_commands"])
+            # Older checkpoints predate history and default to stateless (0).
+            args.history = int(ckpt_config.get("history_steps", 0))
             print(
                 f"[aitrain] resuming from {resume_path} "
                 f"(checkpoint epoch={resume_ckpt.get('epoch', 0)})"
@@ -629,8 +727,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     train_indices, val_indices = split_samples(samples, args.val_fraction, args.seed)
     print(f"[aitrain] split: train={len(train_indices)} val={len(val_indices)}")
 
-    train_dataset = ReplayCommandDataset(train_indices, unit_vocab, command_vocab, args.max_units, args.max_commands)
-    val_dataset = ReplayCommandDataset(val_indices, unit_vocab, command_vocab, args.max_units, args.max_commands)
+    train_dataset = ReplayCommandDataset(
+        train_indices, unit_vocab, command_vocab, args.max_units, args.max_commands,
+        history_steps=args.history, all_samples=samples,
+    )
+    val_dataset = ReplayCommandDataset(
+        val_indices, unit_vocab, command_vocab, args.max_units, args.max_commands,
+        history_steps=args.history, all_samples=samples,
+    )
 
     def make_loader(dataset, shuffle: bool):
         kwargs = dict(
@@ -679,6 +783,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             num_decoder_layers=args.decoder_layers,
             dim_feedforward=args.dim_feedforward,
             dropout=args.dropout,
+            history_steps=args.history,
         )
     model = CommandTransformer(config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -37,6 +38,18 @@ private:
 	void IssueCommandsForToken(const std::string& token, int targetUnitId, const float targetPos[3], int frame, const std::vector<int>& idleOwnUnits);
 	float GroundHeight(float x, float z) const;
 
+	struct HistoryFrame {
+		std::vector<int64_t> unitDefIds;
+		std::vector<float> unitFeatures;
+		std::vector<uint8_t> unitMask;
+		std::vector<float> globalFeatures;
+		int actionClass = 0;
+		float actionXY[2] = {0.0f, 0.0f};
+	};
+	void PushHistory(std::vector<int64_t>&& unitDefIds, std::vector<float>&& unitFeatures,
+		std::vector<uint8_t>&& unitMask, std::vector<float>&& globalFeatures,
+		int actionClass, float actionX, float actionY);
+
 	static float SafeLog(float value);
 	static bool IsTokenBuild(const std::string& token, std::string& name);
 
@@ -54,7 +67,9 @@ private:
 	int unitFeatureDim = 31;
 	int globalFeatureDim = 8;
 	int maxCommands = 4;
+	int historySteps = 0;
 	int unknownUnitIndex = 1;
+	std::deque<HistoryFrame> historyFrames;
 	std::unordered_map<std::string, int> unitVocab;
 	std::vector<std::string> commandVocab;
 	std::vector<int> tokenToUnitId;

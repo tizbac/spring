@@ -156,6 +156,8 @@ bool CNeuralAI::LoadMeta(const std::string& text)
 			ls >> globalFeatureDim;
 		} else if (tag == "MAX_COMMANDS") {
 			ls >> maxCommands;
+		} else if (tag == "HISTORY_STEPS") {
+			ls >> historySteps;
 		} else if (tag == "UNKNOWN_UNIT_INDEX") {
 			ls >> unknownUnitIndex;
 		} else if (tag == "UNIT_VOCAB") {
@@ -332,6 +334,7 @@ bool CNeuralAI::Init()
 		Log("[RecoilNeuralAI] units=" + std::to_string(unitVocab.size()) +
 			" commands=" + std::to_string(commandVocab.size()) +
 			" maxCommands=" + std::to_string(maxCommands) +
+			" historySteps=" + std::to_string(historySteps) +
 			" interval=" + std::to_string(decisionInterval));
 	}
 	return true;
@@ -365,6 +368,31 @@ float CNeuralAI::GroundHeight(float x, float z) const
 	const int sx = std::clamp(static_cast<int>(x / SQUARE_SIZE), 0, mapSqWidth - 1);
 	const int sz = std::clamp(static_cast<int>(z / SQUARE_SIZE), 0, mapSqHeight - 1);
 	return heightMap[static_cast<size_t>(sz) * mapSqWidth + sx];
+}
+
+void CNeuralAI::PushHistory(
+	std::vector<int64_t>&& unitDefIds,
+	std::vector<float>&& unitFeatures,
+	std::vector<uint8_t>&& unitMask,
+	std::vector<float>&& globalFeatures,
+	int actionClass,
+	float actionX,
+	float actionY
+) {
+	if (historySteps <= 0)
+		return;
+
+	HistoryFrame frame;
+	frame.unitDefIds = std::move(unitDefIds);
+	frame.unitFeatures = std::move(unitFeatures);
+	frame.unitMask = std::move(unitMask);
+	frame.globalFeatures = std::move(globalFeatures);
+	frame.actionClass = actionClass;
+	frame.actionXY[0] = actionX;
+	frame.actionXY[1] = actionY;
+	historyFrames.push_back(std::move(frame));
+	while (static_cast<int>(historyFrames.size()) > historySteps)
+		historyFrames.pop_front();
 }
 
 bool CNeuralAI::IsTokenBuild(const std::string& token, std::string& name)
@@ -539,7 +567,8 @@ void CNeuralAI::OnUpdate(int frame)
 	const int64_t maskShape[2] = {1, n};
 	const int64_t globalShape[2] = {1, globalFeatureDim};
 
-	OrtValue* inputValues[4] = {nullptr, nullptr, nullptr, nullptr};
+	const int H = std::max(0, historySteps);
+	std::vector<OrtValue*> inputValues(4 + (H > 0 ? 7 : 0), nullptr);
 	OrtValue* outputValues[3] = {nullptr, nullptr, nullptr};
 
 	auto releaseInputs = [this, &inputValues]() {
@@ -562,20 +591,107 @@ void CNeuralAI::OnUpdate(int frame)
 		return false;
 	};
 
-	const bool created =
-		checkStatus(ort->CreateTensorWithDataAsOrtValue(ortMemoryInfo, unitDefIds.data(), unitDefIds.size() * sizeof(int64_t), idsShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inputValues[0]), "input ids") &&
-		checkStatus(ort->CreateTensorWithDataAsOrtValue(ortMemoryInfo, unitFeatures.data(), unitFeatures.size() * sizeof(float), featShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[1]), "input features") &&
-		checkStatus(ort->CreateTensorWithDataAsOrtValue(ortMemoryInfo, unitMask.data(), unitMask.size() * sizeof(uint8_t), maskShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &inputValues[2]), "input mask") &&
-		checkStatus(ort->CreateTensorWithDataAsOrtValue(ortMemoryInfo, globalFeatures.data(), globalFeatures.size() * sizeof(float), globalShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[3]), "input global");
+	// Prepare the previous H decision states/actions if the model was trained
+	// with history context.
+	std::vector<int64_t> histIds;
+	std::vector<float> histFeats;
+	std::vector<uint8_t> histMask;
+	std::vector<float> histGlobals;
+	std::vector<int64_t> histActions;
+	std::vector<float> histXY;
+	std::vector<uint8_t> histValid;
+
+	if (H > 0) {
+		int histN = 1;
+		for (const HistoryFrame& frame: historyFrames)
+			histN = std::max(histN, static_cast<int>(frame.unitDefIds.size()));
+
+		histIds.assign(static_cast<size_t>(H) * histN, 0);
+		histFeats.assign(static_cast<size_t>(H) * histN * unitFeatureDim, 0.0f);
+		histMask.assign(static_cast<size_t>(H) * histN, 0);
+		histGlobals.assign(static_cast<size_t>(H) * globalFeatureDim, 0.0f);
+		histActions.assign(static_cast<size_t>(H), 0);
+		histXY.assign(static_cast<size_t>(H) * 2, 0.0f);
+		histValid.assign(static_cast<size_t>(H), 0);
+
+		const int firstSlot = H - static_cast<int>(historyFrames.size());
+		for (int i = 0; i < static_cast<int>(historyFrames.size()); ++i) {
+			const int slot = firstSlot + i;
+			const HistoryFrame& frame = historyFrames[i];
+			const int count = std::min(histN, static_cast<int>(frame.unitDefIds.size()));
+			const size_t base = static_cast<size_t>(slot) * histN;
+			for (int u = 0; u < count; ++u)
+				histIds[base + u] = frame.unitDefIds[u];
+			if (count > 0) {
+				std::copy_n(frame.unitFeatures.begin(), static_cast<size_t>(count) * unitFeatureDim,
+					histFeats.begin() + base * unitFeatureDim);
+				std::copy_n(frame.unitMask.begin(), count, histMask.begin() + base);
+			}
+			for (int g = 0; g < std::min(globalFeatureDim, static_cast<int>(frame.globalFeatures.size())); ++g)
+				histGlobals[static_cast<size_t>(slot) * globalFeatureDim + g] = frame.globalFeatures[g];
+			histActions[slot] = frame.actionClass;
+			histXY[static_cast<size_t>(slot) * 2 + 0] = frame.actionXY[0];
+			histXY[static_cast<size_t>(slot) * 2 + 1] = frame.actionXY[1];
+			histValid[slot] = 1;
+		}
+	}
+
+	auto createTensor = [&](void* data, size_t bytes, const int64_t* shape, size_t len, ONNXTensorElementDataType type, OrtValue** out, const char* what) -> bool {
+		return checkStatus(ort->CreateTensorWithDataAsOrtValue(ortMemoryInfo, data, bytes, shape, len, type, out), what);
+	};
+
+	bool created =
+		createTensor(unitDefIds.data(), unitDefIds.size() * sizeof(int64_t), idsShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inputValues[0], "input ids") &&
+		createTensor(unitFeatures.data(), unitFeatures.size() * sizeof(float), featShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[1], "input features") &&
+		createTensor(unitMask.data(), unitMask.size() * sizeof(uint8_t), maskShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &inputValues[2], "input mask") &&
+		createTensor(globalFeatures.data(), globalFeatures.size() * sizeof(float), globalShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[3], "input global");
+
+	std::vector<const char*> inputNames = {
+		"unit_def_ids", "unit_features", "unit_mask", "global_features"
+	};
+
+	if (created && H > 0) {
+		int histN = 1;
+		for (const HistoryFrame& frame: historyFrames)
+			histN = std::max(histN, static_cast<int>(frame.unitDefIds.size()));
+
+		const int64_t histIdsShape[3] = {1, H, histN};
+		const int64_t histFeatShape[4] = {1, H, histN, unitFeatureDim};
+		const int64_t histMaskShape[3] = {1, H, histN};
+		const int64_t histGlobalShape[3] = {1, H, globalFeatureDim};
+		const int64_t histActionShape[2] = {1, H};
+		const int64_t histXYShape[3] = {1, H, 2};
+		const int64_t histValidShape[2] = {1, H};
+
+		created =
+			createTensor(histIds.data(), histIds.size() * sizeof(int64_t), histIdsShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inputValues[4], "input history ids") &&
+			createTensor(histFeats.data(), histFeats.size() * sizeof(float), histFeatShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[5], "input history features") &&
+			createTensor(histMask.data(), histMask.size() * sizeof(uint8_t), histMaskShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &inputValues[6], "input history mask") &&
+			createTensor(histGlobals.data(), histGlobals.size() * sizeof(float), histGlobalShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[7], "input history global") &&
+			createTensor(histActions.data(), histActions.size() * sizeof(int64_t), histActionShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inputValues[8], "input history actions") &&
+			createTensor(histXY.data(), histXY.size() * sizeof(float), histXYShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[9], "input history xy") &&
+			createTensor(histValid.data(), histValid.size() * sizeof(uint8_t), histValidShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &inputValues[10], "input history valid");
+
+		if (created) {
+			inputNames.insert(inputNames.end(), {
+				"history_unit_def_ids",
+				"history_unit_features",
+				"history_unit_mask",
+				"history_global_features",
+				"history_action_classes",
+				"history_action_xy",
+				"history_valid",
+			});
+		}
+	}
 
 	if (!created) {
 		releaseInputs();
 		return;
 	}
 
-	const char* inputNames[4] = {"unit_def_ids", "unit_features", "unit_mask", "global_features"};
 	const char* outputNames[3] = {"command_logits", "target_xy", "target_unit_logits"};
-	const bool ran = checkStatus(ort->Run(ortSession, nullptr, inputNames, inputValues, 4, outputNames, 3, outputValues), "Run");
+	const bool ran = checkStatus(ort->Run(ortSession, nullptr, inputNames.data(), inputValues.data(), inputValues.size(), outputNames, 3, outputValues), "Run");
 	releaseInputs(); // inputs can be released after Run returns
 
 	if (!ran) {
@@ -606,6 +722,9 @@ void CNeuralAI::OnUpdate(int frame)
 	}
 
 	const int numCommandClasses = static_cast<int>(commandVocab.size());
+	int firstActionClass = 0;
+	float firstActionX = 0.0f;
+	float firstActionZ = 0.0f;
 
 	for (int slot = 0; slot < maxCommands; ++slot) {
 		const float* slotLogits = cmdLogits + slot * numCommandClasses;
@@ -622,8 +741,15 @@ void CNeuralAI::OnUpdate(int frame)
 			continue;
 
 		const float* slotXY = targetXY + slot * 2;
-		const float tx = std::clamp(slotXY[0], 0.0f, 1.0f) * mapWidthElmos;
-		const float tz = std::clamp(slotXY[1], 0.0f, 1.0f) * mapHeightElmos;
+		const float nx = std::clamp(slotXY[0], 0.0f, 1.0f);
+		const float nz = std::clamp(slotXY[1], 0.0f, 1.0f);
+		if (slot == 0) {
+			firstActionClass = bestClass;
+			firstActionX = nx;
+			firstActionZ = nz;
+		}
+		const float tx = nx * mapWidthElmos;
+		const float tz = nz * mapHeightElmos;
 		const float targetPos[3] = {tx, GroundHeight(tx, tz), tz};
 
 		const float* slotUnit = unitLogits + slot * n;
@@ -638,6 +764,20 @@ void CNeuralAI::OnUpdate(int frame)
 	}
 
 	releaseOutputs();
+
+	// Keep the state of decision frames where a command was actually
+	// predicted/sent (history is a ring of the last H command events).
+	if (H > 0 && firstActionClass != 0) {
+		PushHistory(
+			std::move(unitDefIds),
+			std::move(unitFeatures),
+			std::move(unitMask),
+			std::move(globalFeatures),
+			firstActionClass,
+			firstActionX,
+			firstActionZ
+		);
+	}
 }
 
 void CNeuralAI::IssueCommandsForToken(const std::string& token, int targetUnitId, const float targetPos[3], int frame, const std::vector<int>& idleOwnUnits)

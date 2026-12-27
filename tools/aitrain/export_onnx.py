@@ -53,7 +53,12 @@ def write_meta_files(checkpoint: dict, meta_json_path: Path, meta_txt_path: Path
     meta = {
         "format": "aitrain-onnx-v1",
         "model_config": config,
-        "inputs": ["unit_def_ids", "unit_features", "unit_mask", "global_features"],
+        "inputs": (
+            ["unit_def_ids", "unit_features", "unit_mask", "global_features"]
+            + (["history_unit_def_ids", "history_unit_features", "history_unit_mask",
+                "history_global_features", "history_action_classes",
+                "history_action_xy", "history_valid"] if int(config.get("history_steps", 0)) > 0 else [])
+        ),
         "outputs": ["command_logits", "target_xy", "target_unit_logits"],
         "unit_vocab": unit_vocab,
         "command_vocab": command_vocab,
@@ -76,6 +81,7 @@ def write_meta_files(checkpoint: dict, meta_json_path: Path, meta_txt_path: Path
         f"UNIT_FEATURE_DIM {int(config['unit_feature_dim'])}",
         f"GLOBAL_FEATURE_DIM {int(config['global_feature_dim'])}",
         f"MAX_COMMANDS {int(config['max_commands'])}",
+        f"HISTORY_STEPS {int(config.get('history_steps', 0))}",
         f"UNKNOWN_UNIT_INDEX {int(meta['unknown_unit_index'])}",
     ]
     for name, idx in sorted(unit_vocab.items(), key=lambda kv: kv[1]):
@@ -106,6 +112,48 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
     unit_features = torch.randn((batch, num_units, config.unit_feature_dim), dtype=torch.float32)
     unit_mask = torch.ones((batch, num_units), dtype=torch.bool)
     global_features = torch.randn((batch, config.global_feature_dim), dtype=torch.float32)
+
+    hist_steps = int(getattr(config, "history_steps", 0))
+    history_inputs = []
+    input_names = ["unit_def_ids", "unit_features", "unit_mask", "global_features"]
+    dynamic_axes = {
+        "unit_def_ids": {0: "batch", 1: "num_units"},
+        "unit_features": {0: "batch", 1: "num_units"},
+        "unit_mask": {0: "batch", 1: "num_units"},
+        "global_features": {0: "batch"},
+        "command_logits": {0: "batch"},
+        "target_xy": {0: "batch"},
+        "target_unit_logits": {0: "batch", 2: "num_units"},
+    }
+    if hist_steps > 0:
+        hist_units = 32
+        history_inputs = [
+            torch.zeros((batch, hist_steps, hist_units), dtype=torch.long),
+            torch.zeros((batch, hist_steps, hist_units, config.unit_feature_dim), dtype=torch.float32),
+            torch.zeros((batch, hist_steps, hist_units), dtype=torch.bool),
+            torch.zeros((batch, hist_steps, config.global_feature_dim), dtype=torch.float32),
+            torch.zeros((batch, hist_steps), dtype=torch.long),
+            torch.zeros((batch, hist_steps, 2), dtype=torch.float32),
+            torch.zeros((batch, hist_steps), dtype=torch.bool),
+        ]
+        input_names += [
+            "history_unit_def_ids",
+            "history_unit_features",
+            "history_unit_mask",
+            "history_global_features",
+            "history_action_classes",
+            "history_action_xy",
+            "history_valid",
+        ]
+        dynamic_axes.update({
+            "history_unit_def_ids": {0: "batch", 2: "history_units"},
+            "history_unit_features": {0: "batch", 2: "history_units"},
+            "history_unit_mask": {0: "batch", 2: "history_units"},
+            "history_global_features": {0: "batch"},
+            "history_action_classes": {0: "batch"},
+            "history_action_xy": {0: "batch"},
+            "history_valid": {0: "batch"},
+        })
 
     class ExportWrapper(torch.nn.Module):
         """ONNX-friendly wrapper using the same weights as CommandTransformer.
@@ -207,22 +255,62 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
                 x = self.inner.decoder.norm(x)
             return x
 
-        def forward(self, unit_def_ids, unit_features, unit_mask, global_features):
+        def _history_tokens(self, ids, feats, mask, globals_, actions, xy, valid):
+            inner = self.inner
+            hist_tokens = inner.unit_def_embed(ids) + inner.unit_feature_proj(feats)
+            mask_f = mask.unsqueeze(-1).to(hist_tokens.dtype)
+            counts = mask_f.sum(dim=2).clamp(min=1.0)
+            mean_unit = (hist_tokens * mask_f).sum(dim=2) / counts
+            hist_global = inner.global_feature_proj(globals_)
+            hist_action = inner.history_action_embed(actions)
+            hist_xy = inner.history_xy_proj(xy)
+            hist = inner.history_norm(mean_unit + hist_global + hist_action + hist_xy)
+            hist = hist + inner.history_pos_embed.unsqueeze(0).to(hist.dtype)
+            return hist * valid.unsqueeze(-1).to(hist.dtype)
+
+        def forward(
+            self,
+            unit_def_ids,
+            unit_features,
+            unit_mask,
+            global_features,
+            history_unit_def_ids=None,
+            history_unit_features=None,
+            history_unit_mask=None,
+            history_global_features=None,
+            history_action_classes=None,
+            history_action_xy=None,
+            history_valid=None,
+        ):
             inner = self.inner
             unit_tokens = inner.unit_def_embed(unit_def_ids) + inner.unit_feature_proj(unit_features)
             unit_tokens = unit_tokens * unit_mask.unsqueeze(-1).to(unit_tokens.dtype)
             global_token = inner.global_feature_proj(global_features).unsqueeze(1)
             seq = torch.cat([global_token, unit_tokens], dim=1)
             global_mask = torch.ones((seq.shape[0], 1), dtype=torch.bool, device=seq.device)
-            padding_mask = ~torch.cat([global_mask, unit_mask], dim=1)
+            valid_mask = torch.cat([global_mask, unit_mask], dim=1)
 
+            if inner.config.history_steps > 0:
+                hist_tokens = self._history_tokens(
+                    history_unit_def_ids,
+                    history_unit_features,
+                    history_unit_mask,
+                    history_global_features,
+                    history_action_classes,
+                    history_action_xy,
+                    history_valid,
+                )
+                seq = torch.cat([seq, hist_tokens], dim=1)
+                valid_mask = torch.cat([valid_mask, history_valid], dim=1)
+
+            padding_mask = ~valid_mask
             memory = self._encoder_forward(seq, padding_mask)
             queries = inner.command_queries.unsqueeze(0).expand(seq.shape[0], -1, -1)
             decoded = self._decoder_forward(queries, memory, padding_mask)
 
             command_logits = inner.command_head(decoded)
             target_xy = torch.sigmoid(inner.target_xy_head(decoded))
-            unit_memory = memory[:, 1:, :]
+            unit_memory = memory[:, 1:1 + unit_def_ids.shape[1], :]
             q = inner.pointer_query(decoded)
             k = inner.pointer_key(unit_memory)
             pointer_logits = torch.matmul(q, k.transpose(1, 2)) / (inner.config.d_model ** 0.5)
@@ -244,19 +332,11 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
         with torch.no_grad():
             torch.onnx.export(
                 wrapper,
-                (unit_def_ids, unit_features, unit_mask, global_features),
+                (unit_def_ids, unit_features, unit_mask, global_features, *history_inputs),
                 str(onnx_path),
-                input_names=["unit_def_ids", "unit_features", "unit_mask", "global_features"],
+                input_names=input_names,
                 output_names=["command_logits", "target_xy", "target_unit_logits"],
-                dynamic_axes={
-                    "unit_def_ids": {0: "batch", 1: "num_units"},
-                    "unit_features": {0: "batch", 1: "num_units"},
-                    "unit_mask": {0: "batch", 1: "num_units"},
-                    "global_features": {0: "batch"},
-                    "command_logits": {0: "batch"},
-                    "target_xy": {0: "batch"},
-                    "target_unit_logits": {0: "batch", 2: "num_units"},
-                },
+                dynamic_axes=dynamic_axes,
                 opset_version=opset,
                 do_constant_folding=True,
                 dynamo=False,
@@ -283,14 +363,37 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
             mask2 = torch.ones((1, n2), dtype=torch.bool)
             mask2[0, 10:] = False
             glob2 = torch.randn((1, config.global_feature_dim), dtype=torch.float32)
-            with torch.no_grad():
-                pt_logits, pt_xy, pt_unit = wrapper(ids2, feat2, mask2, glob2)
+            hist2 = []
             ort_inputs = {
                 "unit_def_ids": ids2.numpy().astype(np.int64),
                 "unit_features": feat2.numpy().astype(np.float32),
                 "unit_mask": mask2.numpy().astype(np.bool_),
                 "global_features": glob2.numpy().astype(np.float32),
             }
+            if hist_steps > 0:
+                hist_units = 11
+                hist2 = [
+                    torch.ones((1, hist_steps, hist_units), dtype=torch.long),
+                    torch.randn((1, hist_steps, hist_units, config.unit_feature_dim), dtype=torch.float32),
+                    torch.ones((1, hist_steps, hist_units), dtype=torch.bool),
+                    torch.randn((1, hist_steps, config.global_feature_dim), dtype=torch.float32),
+                    torch.ones((1, hist_steps), dtype=torch.long),
+                    torch.rand((1, hist_steps, 2), dtype=torch.float32),
+                    torch.ones((1, hist_steps), dtype=torch.bool),
+                ]
+                hist2[2][0, 0, 5:] = False
+                hist2[6][0, 0] = False
+                ort_inputs.update({
+                    "history_unit_def_ids": hist2[0].numpy().astype(np.int64),
+                    "history_unit_features": hist2[1].numpy().astype(np.float32),
+                    "history_unit_mask": hist2[2].numpy().astype(np.bool_),
+                    "history_global_features": hist2[3].numpy().astype(np.float32),
+                    "history_action_classes": hist2[4].numpy().astype(np.int64),
+                    "history_action_xy": hist2[5].numpy().astype(np.float32),
+                    "history_valid": hist2[6].numpy().astype(np.bool_),
+                })
+            with torch.no_grad():
+                pt_logits, pt_xy, pt_unit = wrapper(ids2, feat2, mask2, glob2, *hist2)
             ort_logits, ort_xy, ort_unit = session.run(None, ort_inputs)
             max_err = max(
                 float(np.max(np.abs(ort_logits - pt_logits.numpy()))),

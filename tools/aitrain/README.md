@@ -153,6 +153,15 @@ a seeded sample split), and trains `CommandTransformer`:
   - normalized target position,
   - pointer over visible units for unit-targeted commands.
 
+History (`--history N`, default 4; `0` disables it) is a context of the last N
+**command-bearing decision states**: for every past sample where a command was
+issued, the model receives a pooled encoding of that state, the past command
+token and its target position. No-command decision frames are not added to the
+history ring; the history is chronological with padded invalid slots before the
+first commands. Old checkpoints without a `history_steps` field resume as
+stateless (`0`), so existing checkpoints remain compatible; start a fresh run
+(e.g. new `--out` or `--no-resume`) to train with history.
+
 Checkpoints (`best.pt` and `last.pt`) include the model config, vocabularies,
 the `unit_dictionary` mapping unit names to the game's unit-def ids (for Tech
 Annihilation, its unit id table; build command tokens are stored as
@@ -174,7 +183,8 @@ the transformer.
 
 Useful options: `--val-fraction`, `--seed`, `--batch-size`, `--workers`,
 `--prefetch-factor`, `--amp`, `--lr`, `--max-units`, `--max-commands`,
-`--noop-weight`, `--device`, `--resume`, `--no-resume`, `--export-onnx`.
+`--history`, `--noop-weight`, `--device`, `--resume`, `--no-resume`,
+`--export-onnx`.
 
 ## 4. Export ONNX and run the AI in-game
 
