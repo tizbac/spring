@@ -51,7 +51,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--ai-extract-out", str(out_dir),
         f"--ai_extract_stride={args.stride}",
         f"--ai_extract_max_frames={args.max_frames}",
-        f"--ai_extract_max_speed={'false' if args.no_max_speed else 'true'}",
+        f"--ai-extract-max-speed={'false' if args.no_max_speed else 'true'}",
     ]
     cmd += args.engine_arg
     cmd += [str(Path(r).resolve()) for r in args.replays]

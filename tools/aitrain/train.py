@@ -64,7 +64,7 @@ def _priority_sort_units(units: np.ndarray, max_units: int) -> np.ndarray:
     return units[order]
 
 
-def build_unit_features(units: np.ndarray, game: GameMeta) -> np.ndarray:
+def build_unit_features(units: np.ndarray, game: GameMeta, static_table: Optional[np.ndarray] = None) -> np.ndarray:
     n = len(units)
     feats = np.zeros((n, UNIT_FEATURE_DIM), dtype=np.float32)
     if n == 0:
@@ -120,20 +120,25 @@ def build_unit_features(units: np.ndarray, game: GameMeta) -> np.ndarray:
     feats[:, col] = bit(1 << 6); col += 1  # in_radar
     feats[:, col] = bit(FLAG_IS_BUILDER); col += 1
 
-    # Static unit-definition attributes, looked up from meta.json.
-    def_ids = units["unit_def_id"].astype(np.int64)
-    for i, def_id in enumerate(def_ids):
-        ud = game.unit_defs.get(int(def_id))
-        if ud is None:
-            continue
-        feats[i, col] = _safe_log(ud.health)
-        feats[i, col + 1] = _safe_log(ud.metal_cost)
-        feats[i, col + 2] = _safe_log(ud.energy_cost)
-        feats[i, col + 3] = _safe_log(ud.build_power)
-        feats[i, col + 4] = _safe_log(ud.attack_power)
-        feats[i, col + 5] = _safe_log(ud.attack_range)
-        feats[i, col + 6] = 1.0 if ud.builder else 0.0
-        feats[i, col + 7] = 1.0 if ud.can_attack else 0.0
+    # Static unit-definition attributes, precomputed per game in a lookup table.
+    if static_table is not None:
+        def_ids = units["unit_def_id"].astype(np.int64)
+        safe_ids = np.clip(def_ids, 0, static_table.shape[0] - 1)
+        feats[:, col:col + 8] = static_table[safe_ids]
+    else:
+        def_ids = units["unit_def_id"].astype(np.int64)
+        for i, def_id in enumerate(def_ids):
+            ud = game.unit_defs.get(int(def_id))
+            if ud is None:
+                continue
+            feats[i, col] = _safe_log(ud.health)
+            feats[i, col + 1] = _safe_log(ud.metal_cost)
+            feats[i, col + 2] = _safe_log(ud.energy_cost)
+            feats[i, col + 3] = _safe_log(ud.build_power)
+            feats[i, col + 4] = _safe_log(ud.attack_power)
+            feats[i, col + 5] = _safe_log(ud.attack_range)
+            feats[i, col + 6] = 1.0 if ud.builder else 0.0
+            feats[i, col + 7] = 1.0 if ud.can_attack else 0.0
     col += 8
 
     assert col == UNIT_FEATURE_DIM
@@ -166,16 +171,28 @@ class ReplayCommandDataset(Dataset):
         self.max_units = max_units
         self.max_commands = max_commands
 
-        self._def_map_cache: Dict[Path, Dict[int, int]] = {}
+        self._game_table_cache: Dict[Path, Tuple[np.ndarray, np.ndarray, int]] = {}
 
-    def _def_map(self, game: GameMeta) -> Dict[int, int]:
-        cached = self._def_map_cache.get(game.game_dir)
+    def _game_table(self, game: GameMeta) -> Tuple[np.ndarray, np.ndarray, int]:
+        cached = self._game_table_cache.get(game.game_dir)
         if cached is None:
-            cached = {
-                def_id: self.unit_vocab.get(ud.name, UNK_UNIT_INDEX)
-                for def_id, ud in game.unit_defs.items()
-            }
-            self._def_map_cache[game.game_dir] = cached
+            max_def_id = max(game.unit_defs.keys(), default=0)
+            vocab_table = np.full(max_def_id + 1, UNK_UNIT_INDEX, dtype=np.int64)
+            static_table = np.zeros((max_def_id + 1, 8), dtype=np.float32)
+            for def_id, ud in game.unit_defs.items():
+                if def_id < 0 or def_id > max_def_id:
+                    continue
+                vocab_table[def_id] = self.unit_vocab.get(ud.name, UNK_UNIT_INDEX)
+                static_table[def_id, 0] = _safe_log(ud.health)
+                static_table[def_id, 1] = _safe_log(ud.metal_cost)
+                static_table[def_id, 2] = _safe_log(ud.energy_cost)
+                static_table[def_id, 3] = _safe_log(ud.build_power)
+                static_table[def_id, 4] = _safe_log(ud.attack_power)
+                static_table[def_id, 5] = _safe_log(ud.attack_range)
+                static_table[def_id, 6] = 1.0 if ud.builder else 0.0
+                static_table[def_id, 7] = 1.0 if ud.can_attack else 0.0
+            cached = (vocab_table, static_table, max_def_id)
+            self._game_table_cache[game.game_dir] = cached
         return cached
 
     def __len__(self) -> int:
@@ -188,13 +205,16 @@ class ReplayCommandDataset(Dataset):
 
         units = _priority_sort_units(raw["units"], self.max_units)
         n_units = len(units)
-        def_map = self._def_map(game)
+        vocab_table, static_table, max_def_id = self._game_table(game)
 
-        unit_def_ids = np.full(n_units, UNK_UNIT_INDEX, dtype=np.int64)
-        for i, unit in enumerate(units):
-            unit_def_ids[i] = def_map.get(int(unit["unit_def_id"]), UNK_UNIT_INDEX)
-
-        unit_features = build_unit_features(units, game)
+        if n_units:
+            raw_def_ids = units["unit_def_id"].astype(np.int64)
+            safe_def_ids = np.clip(raw_def_ids, 0, max_def_id)
+            unit_def_ids = vocab_table[safe_def_ids].astype(np.int64)
+            unit_features = build_unit_features(units, game, static_table)
+        else:
+            unit_def_ids = np.zeros(0, dtype=np.int64)
+            unit_features = build_unit_features(units, game, static_table)
         global_features = build_global_features(raw["resources"], game)
 
         k = self.max_commands
@@ -356,7 +376,7 @@ def compute_losses(outputs: dict, batch: dict, args, command_weights: Optional[t
     return total, cmd_loss, xy_loss, unit_loss
 
 
-def run_epoch(model, loader, optimizer, device, args, command_weights, train: bool):
+def run_epoch(model, loader, optimizer, device, args, command_weights, train: bool, amp_dtype=None, scaler=None):
     model.train(train)
     total_loss = 0.0
     total_batches = 0
@@ -382,19 +402,27 @@ def run_epoch(model, loader, optimizer, device, args, command_weights, train: bo
 
         batch = move_batch(batch, device)
         with torch.set_grad_enabled(train):
-            outputs = model(
-                batch["unit_def_ids"],
-                batch["unit_features"],
-                batch["unit_mask"],
-                batch["global_features"],
-            )
-            loss, cmd_loss, xy_loss, unit_loss = compute_losses(outputs, batch, args, command_weights)
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                outputs = model(
+                    batch["unit_def_ids"],
+                    batch["unit_features"],
+                    batch["unit_mask"],
+                    batch["global_features"],
+                )
+                loss, cmd_loss, xy_loss, unit_loss = compute_losses(outputs, batch, args, command_weights)
 
         if train:
             optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            optimizer.step()
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                optimizer.step()
 
         total_loss += float(loss.detach())
         total_batches += 1
@@ -446,7 +474,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--data", nargs="+", required=True, help="Directories produced by --ai-extract-out")
     parser.add_argument("--out", default="checkpoints/aitrain", help="Checkpoint output directory")
     parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1.0)
@@ -464,9 +492,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--unit-loss-weight", type=float, default=1.0)
     parser.add_argument("--noop-weight", type=float, default=1.0,
                         help="Cross-entropy loss weight for the NOOP class (default 1.0)")
-    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=4, help="DataLoader worker processes (default: 4)")
+    parser.add_argument("--prefetch-factor", type=int, default=4, help="Batches prefetched per worker")
+    parser.add_argument("--amp", choices=["auto", "bf16", "fp16", "none"], default="auto",
+                        help="Automatic mixed precision on CUDA (default: auto bf16)")
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda")
     parser.add_argument("--max-batches", type=int, default=0, help="Debug: limit batches per epoch (0 = all)")
+    parser.add_argument("--export-onnx", default="", help="After training, export best checkpoint to this ONNX file/directory")
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Resume from checkpoint path, or omit value for auto (best.pt, then last.pt in --out). Default: auto.",
+    )
+    parser.add_argument("--no-resume", action="store_true", help="Start from scratch even if --out has a checkpoint")
     return parser.parse_args(argv)
 
 
@@ -480,7 +520,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         device = torch.device(args.device)
-    print(f"[aitrain] device={device}")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
+
+    amp_dtype = None
+    if device.type == "cuda" and args.amp != "none":
+        if args.amp in ("auto", "bf16") and torch.cuda.is_bf16_supported():
+            amp_dtype = torch.bfloat16
+        elif args.amp in ("auto", "fp16"):
+            amp_dtype = torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16)) if device.type == "cuda" else None
+    print(f"[aitrain] device={device} amp={amp_dtype} batch_size={args.batch_size} workers={args.workers}")
 
     samples, unit_vocab, command_vocab, games = build_index(args.data)
     print(f"[aitrain] found {len(games)} game(s), {len(samples)} sample(s), "
@@ -515,9 +566,65 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for name, _idx in sorted(unit_vocab.items(), key=lambda item: item[1])
         if _idx >= 2
     ]
+
+    # Static 8-feature vector per unit def name (same formula as training input).
+    unit_static: Dict[str, List[float]] = {}
+    for game in games:
+        for ud in game.unit_defs.values():
+            if ud.name in unit_static:
+                continue
+            unit_static[ud.name] = [
+                _safe_log(ud.health),
+                _safe_log(ud.metal_cost),
+                _safe_log(ud.energy_cost),
+                _safe_log(ud.build_power),
+                _safe_log(ud.attack_power),
+                _safe_log(ud.attack_range),
+                1.0 if ud.builder else 0.0,
+                1.0 if ud.can_attack else 0.0,
+            ]
     for game in games:
         players = ", ".join(f"{p.num}:{p.name}(team {p.team})" for p in game.players if p.won)
         print(f"[aitrain]   game {game.name}: winning players = {players or 'none'}")
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Resumable training: auto-load best.pt (falling back to last.pt) from
+    # --out unless --no-resume is given or an explicit --resume PATH is set.
+    resume_ckpt = None
+    resume_path: Optional[Path] = None
+    if not args.no_resume:
+        if args.resume not in (None, "auto"):
+            resume_path = Path(args.resume).expanduser()
+        else:
+            for candidate in (out_dir / "best.pt", out_dir / "last.pt"):
+                if candidate.is_file():
+                    resume_path = candidate
+                    break
+        if resume_path is not None:
+            if not resume_path.is_file():
+                raise FileNotFoundError(f"resume checkpoint not found: {resume_path}")
+            resume_ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+            ckpt_unit_vocab = resume_ckpt.get("unit_vocab")
+            ckpt_command_vocab = resume_ckpt.get("command_vocab")
+            if ckpt_unit_vocab is not None and ckpt_unit_vocab != unit_vocab:
+                raise RuntimeError(
+                    "resume checkpoint unit vocabulary differs from current dataset; "
+                    "use --no-resume or the original data"
+                )
+            if ckpt_command_vocab is not None and list(ckpt_command_vocab) != list(command_vocab):
+                raise RuntimeError(
+                    "resume checkpoint command vocabulary differs from current dataset; "
+                    "use --no-resume or the original data"
+                )
+            ckpt_config = resume_ckpt.get("model_config", {})
+            if "max_commands" in ckpt_config:
+                args.max_commands = int(ckpt_config["max_commands"])
+            print(
+                f"[aitrain] resuming from {resume_path} "
+                f"(checkpoint epoch={resume_ckpt.get('epoch', 0)})"
+            )
 
     train_indices, val_indices = split_samples(samples, args.val_fraction, args.seed)
     print(f"[aitrain] split: train={len(train_indices)} val={len(val_indices)}")
@@ -526,14 +633,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     val_dataset = ReplayCommandDataset(val_indices, unit_vocab, command_vocab, args.max_units, args.max_commands)
 
     def make_loader(dataset, shuffle: bool):
-        return DataLoader(
-            dataset,
+        kwargs = dict(
             batch_size=args.batch_size,
             shuffle=shuffle,
-            num_workers=args.workers,
+            num_workers=max(0, args.workers),
             collate_fn=collate_samples,
             pin_memory=(device.type == "cuda"),
         )
+        if args.workers > 0:
+            kwargs["persistent_workers"] = True
+            kwargs["prefetch_factor"] = max(2, args.prefetch_factor)
+        return DataLoader(dataset, **kwargs)
 
     train_loader = make_loader(train_dataset, True)
     val_loader = make_loader(val_dataset, False)
@@ -542,32 +652,69 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     command_weights = torch.ones(len(command_vocab), dtype=torch.float32, device=device)
     command_weights[0] = args.noop_weight
 
-    config = ModelConfig(
-        unit_vocab_size=len(unit_vocab) + 1,
-        command_vocab_size=len(command_vocab),
-        unit_feature_dim=UNIT_FEATURE_DIM,
-        global_feature_dim=GLOBAL_FEATURE_DIM,
-        max_commands=args.max_commands,
-        d_model=args.d_model,
-        nhead=args.nhead,
-        num_encoder_layers=args.encoder_layers,
-        num_decoder_layers=args.decoder_layers,
-        dim_feedforward=args.dim_feedforward,
-        dropout=args.dropout,
-    )
+    if resume_ckpt is not None:
+        config = ModelConfig.from_dict(resume_ckpt["model_config"])
+        if config.unit_vocab_size != len(unit_vocab) + 1 or config.command_vocab_size != len(command_vocab):
+            raise RuntimeError(
+                "resume checkpoint model config does not match current unit/command vocabularies; "
+                "use --no-resume or the original dataset"
+            )
+        if config.unit_feature_dim != UNIT_FEATURE_DIM or config.global_feature_dim != GLOBAL_FEATURE_DIM:
+            raise RuntimeError("resume checkpoint feature dimensions do not match this training script")
+        print(
+            f"[aitrain] using checkpoint architecture: d_model={config.d_model} "
+            f"layers={config.num_encoder_layers}/{config.num_decoder_layers} "
+            f"max_commands={config.max_commands}"
+        )
+    else:
+        config = ModelConfig(
+            unit_vocab_size=len(unit_vocab) + 1,
+            command_vocab_size=len(command_vocab),
+            unit_feature_dim=UNIT_FEATURE_DIM,
+            global_feature_dim=GLOBAL_FEATURE_DIM,
+            max_commands=args.max_commands,
+            d_model=args.d_model,
+            nhead=args.nhead,
+            num_encoder_layers=args.encoder_layers,
+            num_decoder_layers=args.decoder_layers,
+            dim_feedforward=args.dim_feedforward,
+            dropout=args.dropout,
+        )
     model = CommandTransformer(config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
 
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
+    start_epoch = 1
     best_val = float("inf")
+    if resume_ckpt is not None:
+        model.load_state_dict(resume_ckpt["model_state"])
+        start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
+        if "best_val" in resume_ckpt:
+            best_val = float(resume_ckpt["best_val"])
+        elif "val_metrics" in resume_ckpt and "loss" in resume_ckpt["val_metrics"]:
+            best_val = float(resume_ckpt["val_metrics"]["loss"])
+        if "optimizer_state" in resume_ckpt:
+            try:
+                optimizer.load_state_dict(resume_ckpt["optimizer_state"])
+            except Exception as exc:
+                print(f"[aitrain] warning: could not restore optimizer state ({exc}); using fresh optimizer")
+        else:
+            print("[aitrain] checkpoint has no optimizer state (older checkpoint); using fresh optimizer")
+        if "scheduler_state" in resume_ckpt:
+            try:
+                scheduler.load_state_dict(resume_ckpt["scheduler_state"])
+            except Exception as exc:
+                print(f"[aitrain] warning: could not restore scheduler state ({exc}); using fresh scheduler")
+        print(
+            f"[aitrain] resumed epoch={start_epoch - 1} best_val={best_val:.4f} "
+            f"-> training epochs {start_epoch}..{args.epochs}"
+        )
+
     start_time = time.time()
 
-    for epoch in range(1, args.epochs + 1):
-        train_metrics = run_epoch(model, train_loader, optimizer, device, args, command_weights, train=True)
-        val_metrics = run_epoch(model, val_loader, optimizer, device, args, command_weights, train=False) if len(val_dataset) else {}
+    for epoch in range(start_epoch, args.epochs + 1):
+        train_metrics = run_epoch(model, train_loader, optimizer, device, args, command_weights, train=True, amp_dtype=amp_dtype, scaler=scaler)
+        val_metrics = run_epoch(model, val_loader, optimizer, device, args, command_weights, train=False, amp_dtype=amp_dtype, scaler=scaler) if len(val_dataset) else {}
         scheduler.step()
 
         elapsed = time.time() - start_time
@@ -596,6 +743,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "unit_vocab": unit_vocab,
             "command_vocab": list(command_vocab),
             "unit_dictionary": unit_dictionary,
+            "unit_static": unit_static,
             "state_unit_token_to_unit_id": unit_token_to_unit_id,
             "unknown_unit_token": UNK_UNIT_TOKEN,
             "unknown_unit_index": UNK_UNIT_INDEX,
@@ -611,6 +759,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "coordinate_normalization": "positions and command targets are x/map_width, z/map_height in [0,1]",
             "args": vars(args),
             "model_state": model.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "scheduler_state": scheduler.state_dict(),
+            "best_val": best_val,
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,
         }
@@ -618,10 +769,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if val_metrics and val_metrics["loss"] < best_val:
             best_val = val_metrics["loss"]
+            checkpoint["best_val"] = best_val
             torch.save(checkpoint, out_dir / "best.pt")
             print(f"[aitrain] saved new best checkpoint to {out_dir / 'best.pt'} (val_loss={best_val:.4f})")
 
     print(f"[aitrain] done in {time.time() - start_time:.1f}s; checkpoints in {out_dir}")
+
+    if args.export_onnx:
+        from export_onnx import export_checkpoint
+
+        source_ckpt = out_dir / "best.pt" if (out_dir / "best.pt").is_file() else out_dir / "last.pt"
+        export_checkpoint(source_ckpt, args.export_onnx, verify=True)
     return 0
 
 

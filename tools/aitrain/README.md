@@ -26,6 +26,19 @@ Or through the helper:
 python tools/aitrain/extract_replays.py --out dataset replay1.sdfz replay2.sdfz
 ```
 
+To extract every replay in a directory concurrently (default 2 workers) with a
+progress bar and idempotent skipping of already completed replays:
+
+```bash
+python tools/aitrain/extract_dir.py ~/.spring/demos --out dataset -j 2
+```
+
+Completed games get a `.extract_done.json` marker; legacy completed directories
+are validated by reading each `samples.bin` to its exact end before being
+skipped. `--max-frames N` limits work per replay; `--recursive` searches
+subdirectories; `--engine`, `--isolation-dir`, `--spring-data`, `--no-isolation`
+and `--engine-arg` handle custom engine/data setups.
+
 Options:
 
 - `--ai-extract-out DIR`: enable extraction and choose the output root.
@@ -115,6 +128,18 @@ python tools/aitrain/train.py \
   --epochs 10
 ```
 
+Training is resumable by default: if `--out/best.pt` exists (or `last.pt` when
+there is no best), the script reloads the model, optimizer/scheduler state when
+available, the completed epoch and best validation loss, and continues from the
+next epoch. `--epochs` is the total target epoch (for example, resuming an
+epoch-5 checkpoint with `--epochs 20` runs epochs 6..20). Use `--resume PATH`
+for an explicit checkpoint or `--no-resume` to start fresh.
+
+Performance defaults are tuned for a GPU: `batch_size=32`, four DataLoader
+workers with prefetch/persistent workers, vectorized feature construction, and
+automatic bf16 AMP on CUDA (override with `--amp none/bf16/fp16`). `--device
+cpu` is still supported.
+
 The script builds global unit-type and command-token vocabularies, creates a
 train/validation split (`--val-fraction`, seeded; whole games when several
 replays are present and that stays close to the requested fraction, otherwise
@@ -147,5 +172,48 @@ or unhandled unit names from another game map to the explicit `<UNK>` token
 build power and other continuous characteristics are still encoded and used by
 the transformer.
 
-Useful options: `--val-fraction`, `--seed`, `--batch-size`, `--lr`,
-`--max-units`, `--max-commands`, `--noop-weight`, `--device`.
+Useful options: `--val-fraction`, `--seed`, `--batch-size`, `--workers`,
+`--prefetch-factor`, `--amp`, `--lr`, `--max-units`, `--max-commands`,
+`--noop-weight`, `--device`, `--resume`, `--no-resume`, `--export-onnx`.
+
+## 4. Export ONNX and run the AI in-game
+
+Export directly after training (or from any checkpoint):
+
+```bash
+python tools/aitrain/train.py --data dataset --out checkpoints/aitrain \
+  --epochs 100 --export-onnx checkpoints/aitrain/onnx
+
+# or standalone
+python tools/aitrain/export_onnx.py \
+  --checkpoint checkpoints/aitrain/best.pt \
+  --out checkpoints/aitrain/onnx
+```
+
+This writes `model.onnx`, `model_meta.json` and the engine-facing
+`model_meta.txt`. The ONNX graph has dynamic batch and `num_units` dimensions
+and is verified against PyTorch with ONNX Runtime when available. Inputs are
+`unit_def_ids`, `unit_features`, `unit_mask`, `global_features`; outputs are
+`command_logits`, `target_xy`, `target_unit_logits`.
+
+Put `model.onnx` and `model_meta.txt` inside the game files, e.g. at
+`models/aitrain/model.onnx` and `models/aitrain/model_meta.txt` in the game
+archive. The native Skirmish AI `AI/Skirmish/RecoilNeuralAI` loads both files
+from the game VFS via the AI callback (no external model path required), runs
+ONNX Runtime inference, decodes command tokens (build tokens map through the
+Tech Annihilation `unit_dictionary`), and issues unit commands.
+
+Build it with:
+
+```bash
+# Debian/Ubuntu: install libonnxruntime-dev first (headers are also vendored
+# under rts/lib/onnxruntime/include; runtime library is still required)
+cmake -S . -B build
+cmake --build build --target RecoilNeuralAI -j 8
+```
+
+If ONNX Runtime is in a custom location, pass
+`-DONNXRUNTIME_INCLUDE_DIR=...` and `-DONNXRUNTIME_LIBRARY=...` at configure.
+The AI exposes `modelpath`, `metapath`, `decisioninterval`, `maxunits` and
+`debug` in `AIOptions.lua`. Select `RecoilNeuralAI` version `0.1` in the start
+script/team AI options.
