@@ -222,3 +222,21 @@ For quick local testing without packing the model into the game files, set
 `RECOIL_NEURAL_ONNX=/path/to/model.onnx` (or `RECOIL_NEURAL_MODEL`). Metadata
 defaults to the sibling `model_meta.txt` (`model.onnx` -> `model_meta.txt`) and
 can be overridden with `RECOIL_NEURAL_META=/path/to/model_meta.txt`.
+
+## 5. Launch a 1v1 game versus the AI
+
+`tools/aitrain/play_vs_ai.py` generates a start script (human on team 0, the AI
+on team 1) and launches the engine:
+
+```bash
+python tools/aitrain/play_vs_ai.py \
+  --game "Tech Annihilation test-12131-a6a3284" \
+  --map "Epic_Black_Dragon_Island_x40_V3.1" \
+  --model checkpoints/aitrain/onnx/model.onnx
+```
+
+Use `--headless` or `--engine PATH` to choose the executable, `--write-only` to
+only generate `aitrain_1v1_script.txt`, and `--side/--enemy-side` to pick
+factions. `--model`/`--meta` set the quick-test environment overrides
+automatically; without them the AI reads `models/aitrain/...` from the game
+VFS.
