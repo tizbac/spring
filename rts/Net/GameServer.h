@@ -94,6 +94,7 @@ public:
 
 	bool PreSimFrame() const { return (serverFrameNum == -1); }
 	bool HasStarted() const { return gameHasStarted; }
+	bool IsDemoFinished() const { return demoFinished; }
 	bool HasGameID() const { return generatedGameID; }
 	bool HasLocalClient() const { return (localClientNumber != -1u); }
 	/// Is the server still running?
@@ -300,6 +301,7 @@ private:
 	mutable spring::recursive_mutex gameServerMutex;
 
 	std::atomic<bool> gameHasStarted{false};
+	std::atomic<bool> demoFinished{false};
 	std::atomic<bool> generatedGameID{false};
 	std::atomic<bool> reloadingServer{false};
 	std::atomic<bool> quitServer{false};

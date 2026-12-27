@@ -5,6 +5,7 @@
 
 #include <string>
 #include <memory>
+#include <vector>
 
 #include "System/Log/ConsoleSink.h"
 #include "System/Input/InputHandler.h"
@@ -53,6 +54,8 @@ private:
 	void Startup();                                 //!< Parses startup data (script etc.) and starts SelectMenu or PreGame
 	void StartScript(const std::string& script);    //!< Starts game from specified script.txt
 	void Reload(const std::string script);          //!< Returns from game back to menu, or directly starts a new game
+	void ReloadDemo(const std::string& demoFile);   //!< Returns from game and starts another replay
+	void ResetForReload();                          //!< Shared cleanup before Reload/ReloadDemo
 	void LoadSpringMenu();                          //!< Load menu (old or luaified depending on start parameters)
 
 	CGameController* RunScript(const std::string& buf);
@@ -61,6 +64,7 @@ private:
 
 private:
 	std::string inputFile;
+	std::vector<std::string> inputFiles;
 
 	// this gets passed along to PreGame (or SelectMenu then PreGame),
 	// and from thereon to GameServer if this client is also the host

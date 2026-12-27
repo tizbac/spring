@@ -7,6 +7,7 @@
 
 #include "ExternalAI/EngineOutHandler.h"
 #include "ExternalAI/SkirmishAIHandler.h"
+#include "Game/AIDataset.h"
 #include "Game/ClientData.h"
 #include "Game/CommandMessage.h"
 #include "Game/GameSetup.h"
@@ -705,6 +706,7 @@ void CGame::ClientReadNet()
 						c.PushParam(param);
 					}
 
+					aiDataset.OnCommand(playerNum, c);
 					selectedUnitsHandler.NetOrder(c, playerNum);
 					AddTraffic(playerNum, packetCode, dataLength);
 				} catch (const netcode::UnpackPacketException& ex) {

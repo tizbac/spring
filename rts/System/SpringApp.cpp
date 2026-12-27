@@ -29,6 +29,7 @@
 #include "aGui/Gui.h"
 #endif
 #include "ExternalAI/AILibraryManager.h"
+#include "Game/AIDataset.h"
 #include "Game/CameraHandler.h"
 #include "Game/ClientSetup.h"
 #include "Game/GameSetup.h"
@@ -162,6 +163,11 @@ DEFINE_string_EX(calc_checksum,      "calc-checksum",      "",    "Calculate nam
  * parallel because they both try to open the same port. This makes automated replay parsing difficult when
  * the same port number is heavily reused across many replays. Forcing onlyLocal solves this. */
 DEFINE_bool_EX  (onlyLocal,              "only-local",     false, "Force OnlyLocal mode (no network listening sockets). Use for parallelized watching of multiplayer replays");
+
+DEFINE_string_EX(ai_extract_out, "ai-extract-out", "", "Extract imitation-learning training data from replay(s) into this output directory and run playback at maximum speed");
+DEFINE_int32    (ai_extract_stride, 15, "Sample replay game state every N simulation frames (default: 15 = 0.5 seconds)");
+DEFINE_int32    (ai_extract_max_frames, 0, "Stop extracting after this simulation frame (0 = full replay)");
+DEFINE_bool_EX  (ai_extract_max_speed, "ai-extract-max-speed", true, "Run replay playback without real-time throttling while extracting data");
 
 
 
@@ -474,8 +480,16 @@ void SpringApp::UpdateInterfaceGeometry()
  */
 void SpringApp::ParseCmdLine(int argc, char* argv[])
 {
-	if (argc >= 2)
-		inputFile = argv[1];
+	inputFile.clear();
+	inputFiles.clear();
+
+	for (int i = 1; i < argc; ++i)
+		inputFiles.push_back(argv[i]);
+
+	if (!inputFiles.empty())
+		inputFile = inputFiles[0];
+
+	aiDataset.Configure(FLAGS_ai_extract_out, FLAGS_ai_extract_stride, FLAGS_ai_extract_max_frames, FLAGS_ai_extract_max_speed);
 
 #ifndef _WIN32
 	if (!FLAGS_nocolor && (getenv("SPRING_NOCOLOR") == nullptr)) {
@@ -745,6 +759,10 @@ void SpringApp::Startup()
 		return;
 	}
 	if (IsReplay(inputFile)) {
+		if (aiDataset.IsEnabled() && inputFiles.size() > 1) {
+			std::vector<std::string> queued(inputFiles.begin() + 1, inputFiles.end());
+			aiDataset.SetQueuedReplays(std::move(queued));
+		}
 		LoadDemoFile(inputFile);
 		return;
 	}
@@ -758,7 +776,7 @@ void SpringApp::Startup()
 
 
 
-void SpringApp::Reload(const std::string script)
+void SpringApp::ResetForReload()
 {
 	LOG("[SpringApp::%s][1]", __func__);
 
@@ -861,6 +879,11 @@ void SpringApp::Reload(const std::string script)
 
 	// must hold or we would loop forever
 	assert(!gu->globalReload);
+}
+
+void SpringApp::Reload(const std::string script)
+{
+	ResetForReload();
 
 	luaMenuController->Reset();
 	// clean changed configs
@@ -876,6 +899,29 @@ void SpringApp::Reload(const std::string script)
 	}
 
 	LOG("[SpringApp::%s][13] reloadCount=%u\n\n\n", __func__, ++reloadCount);
+}
+
+void SpringApp::ReloadDemo(const std::string& demoFile)
+{
+	ResetForReload();
+
+	luaMenuController->Reset();
+	// clean changed configs
+	configHandler->Update();
+
+	LOG("[SpringApp::%s] demo=\"%s\"", __func__, demoFile.c_str());
+
+	clientSetup->hostIP = configHandler->GetString("HostIPDefault");
+	clientSetup->hostPort = configHandler->GetInt("HostPortDefault");
+	clientSetup->myPlayerName = configHandler->GetString("name");
+	clientSetup->SanityCheck();
+	clientSetup->isHost = true;
+
+	pregame = new CPreGame(clientSetup);
+	pregame->AsyncExecute(&CPreGame::LoadDemoFile, demoFile);
+	activeController = pregame;
+
+	LOG("[SpringApp::%s] reloadCount=%u\n\n\n", __func__, ++reloadCount);
 }
 
 /**
@@ -937,8 +983,12 @@ int SpringApp::Run()
 			ILoadSaveHandler::CreateSave(std::move(globalSaveFileData));
 
 			if (gu->globalReload) {
-				// copy; reloadScript is cleared by ResetState
-				Reload(gameSetup->reloadScript);
+				if (aiDataset.HasQueuedReplay()) {
+					ReloadDemo(aiDataset.PopQueuedReplay());
+				} else {
+					// copy; reloadScript is cleared by ResetState
+					Reload(gameSetup->reloadScript);
+				}
 			} else {
 				gu->globalQuit = (!Update() || gu->globalQuit);
 			}

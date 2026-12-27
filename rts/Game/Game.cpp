@@ -5,6 +5,7 @@
 #include <Rml/Backends/RmlUi_Backend.h>
 #include <RmlUi/Core.h>
 #include "Game.h"
+#include "AIDataset.h"
 #include "Camera.h"
 #include "CameraHandler.h"
 #include "ChatMessage.h"
@@ -1201,6 +1202,21 @@ bool CGame::Update()
 	SendClientProcUsage();
 	ClientReadNet(); // issues new SimFrame()s
 
+	const bool extractDone = aiDataset.IsEnabled() && (
+		aiDataset.WantsStop() ||
+		(gameServer != nullptr && gameServer->IsDemoFinished() && clientNet->GetNumWaitingServerPackets() == 0)
+	);
+
+	if (extractDone) {
+		aiDataset.OnGameEnd();
+
+		if (aiDataset.HasQueuedReplay()) {
+			gu->globalReload = true;
+		} else {
+			gu->globalQuit = true;
+		}
+	}
+
 	if (!gameOver) {
 		if (clientNet->NeedsReconnect())
 			clientNet->AttemptReconnect(SpringVersion::GetSync(), Platform::GetPlatformStr());
@@ -1734,6 +1750,9 @@ void CGame::StartPlaying()
 
 	if (saveFileHandler == nullptr)
 		eventHandler.GameStart();
+
+	if (aiDataset.IsEnabled())
+		aiDataset.OnGameStart(gameSetup->demoName, gameServer);
 }
 
 static const char* const tracingSimFrameName = "SimFrame";
@@ -1864,10 +1883,12 @@ void CGame::SimFrame() {
 
 	eventHandler.DbgTimingInfo(TIMING_SIM, lastFrameTime, lastSimFrameTime);
 
+	aiDataset.OnFrame(gs->frameNum);
+
 	FrameMarkEnd(tracingSimFrameName);
 
 	#ifdef HEADLESS
-	{
+	if (!aiDataset.IsMaxSpeed()) {
 		const float msecMaxSimFrameTime = 1000.0f / (GAME_SPEED * gs->wantedSpeedFactor);
 		const float msecDifSimFrameTime = (lastSimFrameTime - lastFrameTime).toMilliSecsf();
 		// multiply by 0.5 to give unsynced code some execution time (50% of our sleep-budget)

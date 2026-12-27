@@ -18,6 +18,7 @@
 #include "Game/ClientSetup.h"
 #include "Game/GameSetup.h"
 
+#include "Game/AIDataset.h"
 #include "Game/Action.h"
 #include "Game/ChatMessage.h"
 #include "Game/CommandMessage.h"
@@ -205,6 +206,7 @@ void CGameServer::Initialize()
 	if (myGameSetup->hostDemo) {
 		Message(spring::format(PlayingDemo, myGameSetup->demoName.c_str()));
 		demoReader.reset(new CDemoReader(myGameSetup->demoName, modGameTime + 0.1f));
+		demoReader->LoadStats();
 	}
 
 	// initialize players, teams & ais
@@ -568,6 +570,7 @@ bool CGameServer::SendDemoData(int targetFrameNum)
 
 	if (demoReader->ReachedEnd()) {
 		demoReader.reset();
+		demoFinished = true;
 		Message(DemoEnd);
 
 		ret = false;
@@ -833,8 +836,16 @@ void CGameServer::Update()
 		// if we are not playing a demo, or have no local client, or the
 		// local client is less than <GAME_SPEED> frames behind, advance
 		// <modGameTime>
-		if (demoReader == nullptr || !HasLocalClient() || (serverFrameNum - players[localClientNumber].lastFrameResponse) < GAME_SPEED)
+		const bool clientCanKeepUp = (demoReader == nullptr || !HasLocalClient() || (serverFrameNum - players[localClientNumber].lastFrameResponse) < GAME_SPEED);
+
+		if (aiDataset.IsEnabled() && aiDataset.IsMaxSpeed() && demoReader != nullptr) {
+			// dataset extraction runs replay playback as fast as the local
+			// client can consume simulation frames (one frame per tick)
+			if (clientCanKeepUp)
+				modGameTime += INV_GAME_SPEED;
+		} else if (clientCanKeepUp) {
 			modGameTime += (tdif * internalSpeed);
+		}
 	}
 
 	if (lastPlayerInfo < (spring_gettime() - playerInfoTime)) {
@@ -844,7 +855,8 @@ void CGameServer::Update()
 			if (!p.isFromDemo) p.CheckForExpiredConnection();
 
 		if (!PreSimFrame()) {
-			LagProtection();
+			if (!(aiDataset.IsEnabled() && aiDataset.IsMaxSpeed()))
+				LagProtection();
 		} else {
 			for (GameParticipant& p: players) {
 				if (p.isFromDemo)
@@ -870,7 +882,7 @@ void CGameServer::Update()
 
 	if (!gameHasStarted)
 		CheckForGameStart();
-	else if (!PreSimFrame() || demoReader != nullptr)
+	else if ((!PreSimFrame() || demoReader != nullptr) && !(aiDataset.IsEnabled() && demoFinished))
 		CreateNewFrame(true, false);
 
 	if (hostif != nullptr) {
@@ -2802,10 +2814,11 @@ void CGameServer::UpdateLoop()
 		Threading::SetAffinity(~0);
 
 		while (!quitServer) {
+			const bool fastExtraction = aiDataset.IsEnabled() && aiDataset.IsMaxSpeed() && !demoFinished;
 
 			if (udpListener != nullptr)
 				udpListener->Update(loopSleepTime);
-			else
+			else if (!fastExtraction)
 				spring_msecs(loopSleepTime).sleep(true);
 
 			std::lock_guard<spring::recursive_mutex> scoped_lock(gameServerMutex);
