@@ -235,8 +235,20 @@ python tools/aitrain/play_vs_ai.py \
   --model checkpoints/aitrain/onnx/model.onnx
 ```
 
-Use `--headless` or `--engine PATH` to choose the executable, `--write-only` to
-only generate `aitrain_1v1_script.txt`, and `--side/--enemy-side` to pick
-factions. `--model`/`--meta` set the quick-test environment overrides
-automatically; without them the AI reads `models/aitrain/...` from the game
+Generate only the start script without launching the engine:
+
+```bash
+python tools/aitrain/play_vs_ai.py \
+  --game "Tech Annihilation test-12131-a6a3284" \
+  --map "Epic_Black_Dragon_Island_x40_V3.1" \
+  --write-only
+```
+
+This writes `aitrain_1v1_script.txt` in the current directory. Use
+`--script-out PATH` to choose another output path, `--headless` or
+`--engine PATH` to choose the executable, `--side/--enemy-side` to pick
+factions, and `--debug` to log AI decisions. `--model`/`--meta` set the
+quick-test environment overrides (`RECOIL_NEURAL_ONNX` /
+`RECOIL_NEURAL_META`) automatically; without them the AI reads
+`models/aitrain/model.onnx` and `models/aitrain/model_meta.txt` from the game
 VFS.
