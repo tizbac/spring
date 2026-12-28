@@ -134,6 +134,7 @@ class SampleIndex:
     num_commands: int
     command_tokens: Tuple[str, ...] = ()
     seq_index: int = 0
+    partial: bool = False
 
 
 def load_game_meta(game_dir: Path) -> GameMeta:
@@ -221,16 +222,6 @@ def command_token(cmd_id: int, meta: GameMeta) -> str:
     return f"cmd:{cmd_id}"
 
 
-def _parse_command_tokens(data, offset: int, num_commands: int, meta: GameMeta) -> Tuple[str, ...]:
-    tokens: List[str] = []
-    pos = offset
-    for _ in range(num_commands):
-        cmd_id, _opts, _nparams, _pad, _p0, _p1, _p2, _p3, _p4, _p5, _p6, _p7, _target_unit, _tx, _ty, _tz, n_selected = COMMAND_FIXED.unpack_from(data, pos)
-        pos += COMMAND_FIXED_SIZE + 4 * int(n_selected)
-        tokens.append(command_token(int(cmd_id), meta))
-    return tuple(tokens)
-
-
 def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Set[str]]:
     """Build an offset index for a samples.bin file and collect command vocabulary."""
     if not path.is_file():
@@ -248,22 +239,65 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
         try:
             magic = data[:8]
             if magic != b"AITRAIN1":
-                raise ValueError(f"{path}: bad magic {magic!r}")
+                return [], observed_tokens
             version, _stride = struct.unpack_from("<II", data, 8)
             if version != 1:
-                raise ValueError(f"{path}: unsupported format version {version}")
+                return [], observed_tokens
 
             pos = 16
             while pos < file_size:
+                # An interrupted extraction may leave a partially written final
+                # sample. Read the usable bytes up to EOF instead of discarding
+                # the file or the complete prefix.
+                if pos + SAMPLE_HEADER_SIZE > file_size:
+                    break
                 seq_index = len(indices)
-                frame, num_units, num_commands = struct.unpack_from("<iII", data, pos)
-                units_end = pos + SAMPLE_HEADER_SIZE + int(num_units) * UNIT_DTYPE.itemsize
-                if units_end > file_size:
-                    raise ValueError(f"{path}: truncated sample at offset {pos}")
+                frame, header_units, header_commands = struct.unpack_from("<iII", data, pos)
+                units_offset = pos + SAMPLE_HEADER_SIZE
+                units_bytes = int(header_units) * UNIT_DTYPE.itemsize
+                available_units_bytes = max(0, min(units_bytes, file_size - units_offset))
+                complete_units = available_units_bytes // UNIT_DTYPE.itemsize
+                partial = False
 
-                tokens = _parse_command_tokens(data, units_end, int(num_commands), meta)
+                if complete_units < int(header_units):
+                    # Truncated inside the unit section: keep the complete unit
+                    # records that are present; no command records follow them.
+                    partial = True
+                    tokens: Tuple[str, ...] = ()
+                    actual_units = int(complete_units)
+                    actual_commands = 0
+                    next_pos = units_offset + complete_units * UNIT_DTYPE.itemsize
+                else:
+                    units_end = units_offset + units_bytes
+                    actual_units = int(header_units)
+                    # Parse as many complete command records as the file holds.
+                    tokens_list: List[str] = []
+                    cmd_pos = units_end
+                    actual_commands = 0
+                    truncated_commands = False
+                    for _ in range(int(header_commands)):
+                        if cmd_pos + COMMAND_FIXED_SIZE > file_size:
+                            truncated_commands = True
+                            break
+                        cmd_id, _opts, _nparams, _pad, _p0, _p1, _p2, _p3, _p4, _p5, _p6, _p7, _target_unit, _tx, _ty, _tz, n_selected = COMMAND_FIXED.unpack_from(data, cmd_pos)
+                        if n_selected < 0:
+                            truncated_commands = True
+                            break
+                        cmd_end = cmd_pos + COMMAND_FIXED_SIZE + 4 * int(n_selected)
+                        if cmd_end > file_size:
+                            truncated_commands = True
+                            break
+                        cmd_pos = cmd_end
+                        actual_commands += 1
+                        tokens_list.append(command_token(int(cmd_id), meta))
+                    tokens = tuple(tokens_list)
+                    next_pos = cmd_pos
+                    if truncated_commands or actual_commands < int(header_commands):
+                        partial = True
+                        # Do not attempt to parse past a truncated command record.
+                        next_pos = file_size
+
                 observed_tokens.update(tokens)
-
                 player = PlayerInfo(-1, "", -1, -1, True, "")
                 indices.append(
                     SampleIndex(
@@ -272,20 +306,17 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
                         path=path,
                         offset=pos,
                         frame=int(frame),
-                        num_units=int(num_units),
-                        num_commands=int(num_commands),
+                        num_units=actual_units,
+                        num_commands=actual_commands,
                         command_tokens=tokens,
                         seq_index=seq_index,
+                        partial=partial,
                     )
                 )
 
-                pos = units_end
-                for _ in range(int(num_commands)):
-                    _cmd_id, _opts, _nparams, _pad, _p0, _p1, _p2, _p3, _p4, _p5, _p6, _p7, _target_unit, _tx, _ty, _tz, n_selected = COMMAND_FIXED.unpack_from(data, pos)
-                    pos += COMMAND_FIXED_SIZE + 4 * int(n_selected)
-
-            if pos != file_size:
-                raise ValueError(f"{path}: trailing bytes at {pos} (size {file_size})")
+                if partial:
+                    break
+                pos = next_pos
         finally:
             data.close()
 
@@ -335,14 +366,16 @@ def read_sample(index: SampleIndex) -> dict:
     """Parse a single sample from disk."""
     data = _get_mmap(index.path)
     offset = index.offset
-    frame, num_units, num_commands = struct.unpack_from("<iII", data, offset)
+    frame, _header_units, _header_commands = struct.unpack_from("<iII", data, offset)
+    num_units = int(index.num_units)
+    num_commands = int(index.num_commands)
     resources = np.frombuffer(data, dtype="<f4", count=8, offset=offset + 12).copy()
     units_offset = offset + SAMPLE_HEADER_SIZE
-    units = np.frombuffer(data, dtype=UNIT_DTYPE, count=int(num_units), offset=units_offset).copy()
+    units = np.frombuffer(data, dtype=UNIT_DTYPE, count=num_units, offset=units_offset).copy()
 
     commands = []
-    pos = units_offset + int(num_units) * UNIT_DTYPE.itemsize
-    for _ in range(int(num_commands)):
+    pos = units_offset + num_units * UNIT_DTYPE.itemsize
+    for _ in range(num_commands):
         unpacked = COMMAND_FIXED.unpack_from(data, pos)
         cmd_id = int(unpacked[0])
         options = int(unpacked[1])

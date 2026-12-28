@@ -128,12 +128,20 @@ python tools/aitrain/train.py \
   --epochs 10
 ```
 
-Training is resumable by default: if `--out/best.pt` exists (or `last.pt` when
-there is no best), the script reloads the model, optimizer/scheduler state when
-available, the completed epoch and best validation loss, and continues from the
-next epoch. `--epochs` is the total target epoch (for example, resuming an
-epoch-5 checkpoint with `--epochs 20` runs epochs 6..20). Use `--resume PATH`
-for an explicit checkpoint or `--no-resume` to start fresh.
+Training is resumable by default: it loads `--out/last.pt` (falling back to
+`best.pt` only if `last.pt` is missing), reloads model, optimizer/scheduler
+state when available, the completed epoch and best validation loss, and
+continues from the next epoch. `--epochs` is the total target epoch (for
+example, resuming an epoch-5 checkpoint with `--epochs 20` runs epochs 6..20).
+Use `--resume PATH` for an explicit checkpoint or `--no-resume` to start fresh.
+In addition to `last.pt` and `best.pt`, each epoch writes an `epoch_NNNN.pt`
+checkpoint and keeps the most recent 10 (`--keep-checkpoints N`).
+
+Dataset readers tolerate partially written/truncated `samples.bin` files from
+interrupted extractions: they read all complete samples and the usable portion
+of the final sample up to EOF (complete unit records and complete command
+records; truncated trailing records are ignored) rather than skipping the
+file. Recovered partial samples are reported in the training log.
 
 Performance defaults are tuned for a GPU: `batch_size=32`, four DataLoader
 workers with prefetch/persistent workers, vectorized feature construction, and

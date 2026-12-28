@@ -600,9 +600,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         nargs="?",
         const="auto",
         default=None,
-        help="Resume from checkpoint path, or omit value for auto (best.pt, then last.pt in --out). Default: auto.",
+        help="Resume from checkpoint path, or omit value for auto (last.pt, then best.pt in --out). Default: auto.",
     )
     parser.add_argument("--no-resume", action="store_true", help="Start from scratch even if --out has a checkpoint")
+    parser.add_argument(
+        "--keep-checkpoints",
+        type=int,
+        default=10,
+        help="Keep the last N epoch checkpoints (in addition to last.pt and best.pt; default: 10)",
+    )
     return parser.parse_args(argv)
 
 
@@ -630,8 +636,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"[aitrain] device={device} amp={amp_dtype} batch_size={args.batch_size} workers={args.workers}")
 
     samples, unit_vocab, command_vocab, games = build_index(args.data)
+    partial_count = sum(1 for s in samples if s.partial)
     print(f"[aitrain] found {len(games)} game(s), {len(samples)} sample(s), "
           f"{len(unit_vocab)} unit type token(s), {len(command_vocab)} command token(s)")
+    if partial_count:
+        print(f"[aitrain] warning: recovered {partial_count} partial sample(s) from truncated bin file(s)")
 
     # Canonical game-specific unit-definition dictionary (for Tech Annihilation
     # this is the Techa unit id table).  The command vocabulary stores build
@@ -686,15 +695,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Resumable training: auto-load best.pt (falling back to last.pt) from
-    # --out unless --no-resume is given or an explicit --resume PATH is set.
+    # Resumable training: auto-load last.pt (falling back to best.pt if no
+    # last.pt exists) from --out unless --no-resume is given or an explicit
+    # --resume PATH is set.
     resume_ckpt = None
     resume_path: Optional[Path] = None
     if not args.no_resume:
         if args.resume not in (None, "auto"):
             resume_path = Path(args.resume).expanduser()
         else:
-            for candidate in (out_dir / "best.pt", out_dir / "last.pt"):
+            for candidate in (out_dir / "last.pt", out_dir / "best.pt"):
                 if candidate.is_file():
                     resume_path = candidate
                     break
@@ -841,6 +851,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             + f"time={elapsed:.1f}s"
         )
 
+        is_best = bool(val_metrics) and val_metrics["loss"] < best_val
+        if is_best:
+            best_val = val_metrics["loss"]
+
         checkpoint = {
             "format": "aitrain-checkpoint-v1",
             "epoch": epoch,
@@ -872,9 +886,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         torch.save(checkpoint, out_dir / "last.pt")
 
-        if val_metrics and val_metrics["loss"] < best_val:
-            best_val = val_metrics["loss"]
-            checkpoint["best_val"] = best_val
+        if args.keep_checkpoints > 0:
+            epoch_path = out_dir / f"epoch_{epoch:04d}.pt"
+            torch.save(checkpoint, epoch_path)
+            epoch_ckpts = sorted(
+                out_dir.glob("epoch_*.pt"),
+                key=lambda p: int(p.stem.split("_", 1)[1]),
+            )
+            for old_ckpt in epoch_ckpts[:-args.keep_checkpoints]:
+                if old_ckpt == epoch_path:
+                    continue
+                try:
+                    old_ckpt.unlink()
+                except OSError:
+                    pass
+
+        if is_best:
             torch.save(checkpoint, out_dir / "best.pt")
             print(f"[aitrain] saved new best checkpoint to {out_dir / 'best.pt'} (val_loss={best_val:.4f})")
 
