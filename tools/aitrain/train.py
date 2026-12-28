@@ -428,6 +428,40 @@ def split_samples(samples: Sequence[SampleIndex], val_fraction: float, seed: int
     return train, val
 
 
+def limit_noop_samples(
+    samples: Sequence[SampleIndex],
+    max_noop_fraction: float,
+    seed: int,
+) -> Tuple[List[SampleIndex], int, int, int]:
+    """Cap no-command samples while keeping every command-bearing sample.
+
+    ``max_noop_fraction`` is the maximum share of the resulting training set
+    that may contain no commands (0..1; 1 disables the limit).  Returns
+    (kept_samples, command_samples, kept_noop, total_noop).
+    """
+    command_samples = [s for s in samples if s.num_commands > 0]
+    noop_samples = [s for s in samples if s.num_commands == 0]
+    total_noop = len(noop_samples)
+    if not noop_samples or not command_samples or max_noop_fraction >= 1.0:
+        return list(samples), len(command_samples), total_noop, total_noop
+
+    fraction = max(0.0, float(max_noop_fraction))
+    max_noop = int(math.floor(len(command_samples) * fraction / max(1e-9, 1.0 - fraction)))
+    max_noop = max(0, max_noop)
+    if total_noop <= max_noop:
+        return list(samples), len(command_samples), total_noop, total_noop
+
+    rng = random.Random(seed)
+    kept_noop_indices = list(range(total_noop))
+    rng.shuffle(kept_noop_indices)
+    keep_ids = {id(noop_samples[i]) for i in kept_noop_indices[:max_noop]}
+    kept = [
+        s for s in samples
+        if s.num_commands > 0 or id(s) in keep_ids
+    ]
+    return kept, len(command_samples), len(keep_ids), total_noop
+
+
 def move_batch(batch: dict, device: torch.device) -> dict:
     return {k: v.to(device) for k, v in batch.items()}
 
@@ -662,6 +696,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--val-fraction", type=float, default=0.2)
+    parser.add_argument(
+        "--max-noop-fraction",
+        type=float,
+        default=0.5,
+        help="Maximum fraction of training samples allowed to be no-command samples "
+             "(0..1, 1 = keep all; default: 0.5). Command samples are always kept.",
+    )
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--max-units", type=int, default=256)
     parser.add_argument("--max-commands", type=int, default=4)
@@ -827,6 +868,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     train_indices, val_indices = split_samples(samples, args.val_fraction, args.seed)
     print(f"[aitrain] split: train={len(train_indices)} val={len(val_indices)}")
+    if args.max_noop_fraction < 0.0:
+        raise ValueError("--max-noop-fraction must be >= 0")
+    train_indices, command_count, kept_noop, total_noop = limit_noop_samples(
+        train_indices, args.max_noop_fraction, args.seed + 1,
+    )
+    if kept_noop != total_noop:
+        print(
+            f"[aitrain] no-command sample limit: kept {kept_noop}/{total_noop} "
+            f"(command samples={command_count}, train={len(train_indices)}, "
+            f"max_noop_fraction={args.max_noop_fraction:.2f})"
+        )
 
     train_dataset = ReplayCommandDataset(
         train_indices, unit_vocab, command_vocab, args.max_units, args.max_commands,
@@ -911,8 +963,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 scheduler.load_state_dict(resume_ckpt["scheduler_state"])
             except Exception as exc:
                 print(f"[aitrain] warning: could not restore scheduler state ({exc}); using fresh scheduler")
+        # Checkpoints may have been created with a different --epochs horizon
+        # (e.g. an old 100-epoch run resumed with --epochs 10000). Always use
+        # the current target horizon so the cosine LR reaches its schedule at
+        # the requested final epoch instead of oscillating on the old T_max.
+        scheduler.T_max = max(1, args.epochs)
+        scheduler.last_epoch = max(0, start_epoch - 1)
+        base_lr = scheduler.base_lrs[0] if scheduler.base_lrs else args.lr
+        progress_frac = min(max(scheduler.last_epoch, 0), scheduler.T_max) / max(1, scheduler.T_max)
+        resumed_lr = scheduler.eta_min + (base_lr - scheduler.eta_min) * (1.0 + math.cos(math.pi * progress_frac)) / 2.0
+        for group in optimizer.param_groups:
+            group["lr"] = resumed_lr
+        scheduler._last_lr = [resumed_lr for _ in optimizer.param_groups]
         print(
             f"[aitrain] resumed epoch={start_epoch - 1} best_val={best_val:.4f} "
+            f"lr={resumed_lr:.6g} (T_max={scheduler.T_max}) "
             f"-> training epochs {start_epoch}..{args.epochs}"
         )
 

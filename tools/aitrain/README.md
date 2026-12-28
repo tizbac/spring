@@ -151,7 +151,12 @@ cpu` is still supported.
 The script prints a per-command-type sample count table (including `NOOP`
 target slots up to `--max-commands`) before training, and renders a per-batch
 progress bar with running loss, batch rate and ETA for each training and
-validation pass.
+validation pass. Because most decision frames have no commands, training caps
+no-command samples with `--max-noop-fraction` (default `0.5` = at most half of
+training samples; `1` keeps all). Command-bearing samples are always kept and
+validation still uses the complete split. On resume, the cosine LR scheduler
+is re-anchored to the current `--epochs` horizon instead of a previous run's
+`T_max`.
 
 The script builds global unit-type and command-token vocabularies, creates a
 train/validation split (`--val-fraction`, seeded; whole games when several
