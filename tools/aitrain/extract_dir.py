@@ -132,7 +132,7 @@ def extraction_is_complete(out_root: Path, replay: Path, all_players: bool = Fal
         return False
 
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
     except Exception:
         return False
 

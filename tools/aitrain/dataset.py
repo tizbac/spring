@@ -183,7 +183,7 @@ class SampleIndex:
 
 def load_game_meta(game_dir: Path) -> GameMeta:
     meta_path = game_dir / "meta.json"
-    with meta_path.open("r", encoding="utf-8") as f:
+    with meta_path.open("r", encoding="utf-8", errors="replace") as f:
         raw = json.load(f)
 
     unit_defs: Dict[int, UnitDefInfo] = {}

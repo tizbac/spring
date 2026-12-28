@@ -60,7 +60,7 @@ std::string JsonEscape(const std::string& in)
 			case '\r': out += "\\r"; break;
 			case '\t': out += "\\t"; break;
 			default:
-				if (c < 0x20) {
+				if (c < 0x20 || c >= 0x80) {
 					char buf[8];
 					snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
 					out += buf;
@@ -71,6 +71,27 @@ std::string JsonEscape(const std::string& in)
 		}
 	}
 
+	return out;
+}
+
+std::string CleanCommandName(const std::string& in)
+{
+	std::string out;
+	out.reserve(in.size());
+	bool lastSpace = true;
+
+	for (const unsigned char c: in) {
+		if (c >= 0x20 && c < 0x7F) {
+			out.push_back((char)c);
+			lastSpace = (c == ' ');
+		} else if ((c == '\n' || c == '\t' || c == '\r') && !lastSpace) {
+			out.push_back(' ');
+			lastSpace = true;
+		}
+	}
+
+	while (!out.empty() && out.back() == ' ')
+		out.pop_back();
 	return out;
 }
 
@@ -758,7 +779,8 @@ void CAIDataset::OnCommandForUnits(int playerNum, const Command& command, const 
 			for (const SCommandDescription* desc: unit->commandAI->GetPossibleCommands()) {
 				if (desc == nullptr || desc->id != rec.cmdId)
 					continue;
-				const std::string& name = !desc->name.empty() ? desc->name : desc->action;
+				const std::string rawName = !desc->name.empty() ? desc->name : desc->action;
+				const std::string name = CleanCommandName(rawName);
 				if (!name.empty())
 					commandNames[rec.cmdId] = name;
 				break;
