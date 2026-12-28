@@ -15,6 +15,7 @@ import math
 import random
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -459,10 +460,96 @@ def compute_losses(outputs: dict, batch: dict, args, command_weights: Optional[t
     return total, cmd_loss, xy_loss, unit_loss
 
 
-def run_epoch(model, loader, optimizer, device, args, command_weights, train: bool, amp_dtype=None, scaler=None):
+def _format_seconds(seconds: float) -> str:
+    seconds = max(0, int(round(seconds)))
+    if seconds >= 3600:
+        return f"{seconds // 3600}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}"
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+class BatchProgress:
+    """Minimal per-batch progress bar (no external dependency)."""
+
+    def __init__(self, total: int, desc: str, width: int = 24, stream=None):
+        self.total = max(0, int(total))
+        self.desc = desc
+        self.width = width
+        self.stream = stream if stream is not None else sys.stdout
+        self.is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        self.start = time.time()
+        self.last_line = ""
+
+    def update(self, batch: int, loss: float) -> None:
+        elapsed = max(1e-6, time.time() - self.start)
+        rate = batch / elapsed
+        fraction = (batch / self.total) if self.total else 1.0
+        fraction = max(0.0, min(1.0, fraction))
+        filled = int(round(self.width * fraction))
+        bar = "#" * filled + "-" * (self.width - filled)
+        remaining = max(0, self.total - batch)
+        eta = (remaining / rate) if rate > 0 else 0.0
+        line = (
+            f"[aitrain] {self.desc} [{bar}] {batch}/{self.total} "
+            f"{fraction * 100:5.1f}% loss={loss:.4f} {rate:5.1f} batch/s "
+            f"eta {_format_seconds(eta)}"
+        )
+        self.last_line = line
+        if self.is_tty:
+            self.stream.write("\r\033[K" + line)
+        else:
+            self.stream.write(line + "\n")
+        self.stream.flush()
+
+    def close(self) -> None:
+        if self.is_tty:
+            self.stream.write("\r\033[K" + self.last_line + "\n")
+            self.stream.flush()
+
+
+def print_command_table(samples: Sequence[SampleIndex], command_vocab: Sequence[str], max_commands: int) -> None:
+    """Print the number of training command samples per command type."""
+    counts: Counter = Counter()
+    for sample in samples:
+        for token in sample.command_tokens[:max_commands]:
+            counts[token] += 1
+
+    total_slots = len(samples) * max_commands
+    noop_count = max(0, total_slots - sum(counts.values()))
+    rows = [
+        (token, counts.get(token, 0))
+        for token in command_vocab
+        if token != NOOP_TOKEN
+    ]
+    for token, count in counts.items():
+        if token != NOOP_TOKEN and token not in command_vocab:
+            rows.append((token, count))
+    rows.append((NOOP_TOKEN, noop_count))
+    rows.sort(key=lambda item: (-item[1], item[0]))
+
+    cmd_width = max([len("Command type"), len("Total")] + [len(token) for token, _ in rows])
+    count_width = max([len("Samples"), len(str(total_slots))] + [len(str(count)) for _, count in rows])
+    share_width = len("Share")
+    border = f"+-{'-' * cmd_width}-+-{'-' * count_width}-+-{'-' * share_width}-+"
+    denom = max(1, total_slots)
+
+    print(f"[aitrain] command type samples (max_commands={max_commands}, total slots={total_slots}):")
+    print(border)
+    print(f"| {'Command type':<{cmd_width}} | {'Samples':>{count_width}} | {'Share':>{share_width}} |")
+    print(border)
+    for token, count in rows:
+        share = f"{100.0 * count / denom:.2f}%"
+        print(f"| {token:<{cmd_width}} | {count:>{count_width}} | {share:>{share_width}} |")
+    print(border)
+    print(f"| {'Total':<{cmd_width}} | {total_slots:>{count_width}} | {'100.00%':>{share_width}} |")
+    print(border)
+
+
+def run_epoch(model, loader, optimizer, device, args, command_weights, train: bool, amp_dtype=None, scaler=None, desc: str = ""):
     model.train(train)
     total_loss = 0.0
     total_batches = 0
+    progress_total = min(len(loader), args.max_batches) if args.max_batches else len(loader)
+    progress = BatchProgress(progress_total, desc or ("train" if train else "val"))
 
     slot_total = 0
     slot_correct = 0
@@ -520,6 +607,7 @@ def run_epoch(model, loader, optimizer, device, args, command_weights, train: bo
 
         total_loss += float(loss.detach())
         total_batches += 1
+        progress.update(total_batches, total_loss / total_batches)
 
         with torch.no_grad():
             pred_classes = outputs["command_logits"].argmax(dim=-1)
@@ -550,6 +638,7 @@ def run_epoch(model, loader, optimizer, device, args, command_weights, train: bo
                 unit_correct += int((unit_pred == batch["target_unit_index"][unit_valid]).sum())
                 unit_total += int(unit_valid.sum())
 
+    progress.close()
     metrics = {
         "loss": total_loss / max(1, total_batches),
         "cmd_acc": slot_correct / max(1, slot_total),
@@ -734,6 +823,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"(checkpoint epoch={resume_ckpt.get('epoch', 0)})"
             )
 
+    print_command_table(samples, command_vocab, args.max_commands)
+
     train_indices, val_indices = split_samples(samples, args.val_fraction, args.seed)
     print(f"[aitrain] split: train={len(train_indices)} val={len(val_indices)}")
 
@@ -828,8 +919,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     start_time = time.time()
 
     for epoch in range(start_epoch, args.epochs + 1):
-        train_metrics = run_epoch(model, train_loader, optimizer, device, args, command_weights, train=True, amp_dtype=amp_dtype, scaler=scaler)
-        val_metrics = run_epoch(model, val_loader, optimizer, device, args, command_weights, train=False, amp_dtype=amp_dtype, scaler=scaler) if len(val_dataset) else {}
+        epoch_label = f"epoch {epoch:03d}/{args.epochs}"
+        train_metrics = run_epoch(
+            model, train_loader, optimizer, device, args, command_weights,
+            train=True, amp_dtype=amp_dtype, scaler=scaler,
+            desc=f"{epoch_label} train",
+        )
+        val_metrics = run_epoch(
+            model, val_loader, optimizer, device, args, command_weights,
+            train=False, amp_dtype=amp_dtype, scaler=scaler,
+            desc=f"{epoch_label} val",
+        ) if len(val_dataset) else {}
         scheduler.step()
 
         elapsed = time.time() - start_time

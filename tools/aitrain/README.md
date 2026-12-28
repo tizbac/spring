@@ -148,6 +148,11 @@ workers with prefetch/persistent workers, vectorized feature construction, and
 automatic bf16 AMP on CUDA (override with `--amp none/bf16/fp16`). `--device
 cpu` is still supported.
 
+The script prints a per-command-type sample count table (including `NOOP`
+target slots up to `--max-commands`) before training, and renders a per-batch
+progress bar with running loss, batch rate and ETA for each training and
+validation pass.
+
 The script builds global unit-type and command-token vocabularies, creates a
 train/validation split (`--val-fraction`, seeded; whole games when several
 replays are present and that stays close to the requested fraction, otherwise
