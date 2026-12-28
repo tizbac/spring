@@ -12,6 +12,7 @@ import argparse
 import bisect
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -29,22 +30,34 @@ from torch.utils.data import DataLoader, Dataset
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dataset import (
+    BUILD_TOKEN,
+    CMD_FLAG_MORPH,
     FLAG_IS_BUILDER,
     FLAG_SELECTED,
+    MORPH_TOKEN,
     NOOP_TOKEN,
     PAD_UNIT_INDEX,
     UNK_UNIT_INDEX,
     UNK_UNIT_TOKEN,
+    UNIT_ORDER_SLOTS,
+    GameMap,
     GameMeta,
     SampleIndex,
+    UnitDefInfo,
     build_index,
+    command_token,
+    load_game_map,
     read_sample,
 )
 from model import CommandTransformer, ModelConfig
 
 
-UNIT_FEATURE_DIM = 31
+UNIT_FEATURE_DIM = 43
 GLOBAL_FEATURE_DIM = 8
+MAP_GRID_SIZE = 16
+MAP_FEATURE_DIM = 8
+BUILD_FEATURE_DIM = 14
+SQUARE_SIZE = 8.0
 
 
 def _safe_log(value: float) -> float:
@@ -55,18 +68,198 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, float(value)))
 
 
-def _priority_sort_units(units: np.ndarray, max_units: int) -> np.ndarray:
+def _log_norm(value: float, scale: float) -> float:
+    return _clamp(math.log1p(max(0.0, float(value))) / math.log1p(scale), 0.0, 1.0)
+
+
+def compute_build_features(ud: UnitDefInfo) -> np.ndarray:
+    """Normalized unit-def characteristics used to generalize build commands."""
+    is_mobile = bool(ud.can_move or ud.can_fly)
+    is_air = bool(ud.can_fly)
+    is_water = bool(ud.float_on_water or ud.can_submerge)
+    is_land = bool(is_mobile and not is_air and not is_water)
+    return np.asarray(
+        [
+            1.0 if is_mobile else 0.0,
+            1.0 if is_land else 0.0,
+            1.0 if is_air else 0.0,
+            1.0 if is_water else 0.0,
+            1.0 if ud.is_factory else 0.0,
+            1.0 if ud.builder else 0.0,
+            1.0 if ud.can_attack else 0.0,
+            _log_norm(ud.attack_range, 3000.0),
+            _log_norm(ud.attack_power, 2000.0),
+            _log_norm(ud.health, 50000.0),
+            _log_norm(ud.metal_cost, 50000.0),
+            _log_norm(ud.energy_cost, 200000.0),
+            _log_norm(ud.speed, 1000.0),
+            _log_norm(ud.build_power, 100.0),
+        ],
+        dtype=np.float32,
+    )
+
+
+def _map_cell_range(cell: int, grid: int, extent: int) -> Tuple[int, int]:
+    start = min(extent - 1, max(0, int(math.floor(cell * extent / grid))))
+    end = min(extent, max(start + 1, int(math.ceil((cell + 1) * extent / grid))))
+    return start, end
+
+
+def build_map_tokens(game: GameMeta, map_data: Optional[GameMap]) -> Tuple[np.ndarray, np.ndarray]:
+    """Coarse 16x16 map grid tokens (position, height, slope proxy, metal stats)."""
+    cells = MAP_GRID_SIZE * MAP_GRID_SIZE
+    features = np.zeros((cells, MAP_FEATURE_DIM), dtype=np.float32)
+    mask = np.zeros(cells, dtype=bool)
+    if map_data is None or map_data.heights.size == 0:
+        return features, mask
+
+    heights = map_data.heights
+    metal = map_data.metal
+    h_range = max(1e-6, map_data.max_height - map_data.min_height)
+    max_metal = int(metal.max()) if metal.size else 0
+    rich_threshold = max(1, int(math.ceil(0.25 * max_metal))) if max_metal > 0 else 1
+    idx = 0
+    for gz in range(MAP_GRID_SIZE):
+        hz0, hz1 = _map_cell_range(gz, MAP_GRID_SIZE, map_data.height_height)
+        mz0, mz1 = _map_cell_range(gz, MAP_GRID_SIZE, map_data.metal_height) if map_data.metal_height else (0, 0)
+        for gx in range(MAP_GRID_SIZE):
+            hx0, hx1 = _map_cell_range(gx, MAP_GRID_SIZE, map_data.height_width)
+            hcell = heights[hz0:hz1, hx0:hx1]
+            hmean = (float(hcell.mean()) - map_data.min_height) / h_range
+            hrange = float(hcell.max() - hcell.min()) / h_range if hcell.size else 0.0
+            metal_mean = metal_max = metal_nonzero = metal_rich = 0.0
+            if map_data.metal_width and map_data.metal_height:
+                mx0, mx1 = _map_cell_range(gx, MAP_GRID_SIZE, map_data.metal_width)
+                mcell = metal[mz0:mz1, mx0:mx1]
+                if mcell.size:
+                    metal_mean = float(mcell.mean()) / 255.0
+                    metal_max = float(mcell.max()) / 255.0
+                    metal_nonzero = float((mcell > 0).mean())
+                    metal_rich = float((mcell >= rich_threshold).mean())
+            features[idx] = [
+                (gx + 0.5) / MAP_GRID_SIZE,
+                (gz + 0.5) / MAP_GRID_SIZE,
+                _clamp(hmean, 0.0, 1.0),
+                _clamp(hrange, 0.0, 1.0),
+                metal_mean,
+                metal_max,
+                metal_nonzero,
+                metal_rich,
+            ]
+            mask[idx] = True
+            idx += 1
+    return features, mask
+
+
+def build_terrain_features(units: np.ndarray, game: GameMeta, map_data: Optional[GameMap]) -> np.ndarray:
+    """Per-unit height, slope, metal and local metal sampled at unit positions."""
+    n = len(units)
+    out = np.zeros((n, 4), dtype=np.float32)
+    if n == 0 or map_data is None or map_data.heights.size == 0:
+        return out
+    map_w = max(game.map_width, 1.0)
+    map_h = max(game.map_height, 1.0)
+    x = units["x"].astype(np.float32)
+    z = units["z"].astype(np.float32)
+    hw, hh = map_data.height_width, map_data.height_height
+    ix = np.clip(np.floor(x * hw / map_w).astype(np.int64), 0, hw - 1)
+    iz = np.clip(np.floor(z * hh / map_h).astype(np.int64), 0, hh - 1)
+    h = map_data.heights
+    h_range = max(1e-6, map_data.max_height - map_data.min_height)
+    hvals = h[iz, ix]
+    out[:, 0] = np.clip((hvals - map_data.min_height) / h_range, 0.0, 1.0)
+    ixm = np.clip(ix - 1, 0, hw - 1)
+    ixp = np.clip(ix + 1, 0, hw - 1)
+    izm = np.clip(iz - 1, 0, hh - 1)
+    izp = np.clip(iz + 1, 0, hh - 1)
+    gx = (h[iz, ixp] - h[iz, ixm]) / (2.0 * SQUARE_SIZE)
+    gz = (h[izp, ix] - h[izm, ix]) / (2.0 * SQUARE_SIZE)
+    out[:, 1] = np.tanh(np.sqrt(gx * gx + gz * gz)).astype(np.float32)
+
+    if map_data.metal_width and map_data.metal_height:
+        mw, mh = map_data.metal_width, map_data.metal_height
+        mx = np.clip(np.floor(x * mw / map_w).astype(np.int64), 0, mw - 1)
+        mz = np.clip(np.floor(z * mh / map_h).astype(np.int64), 0, mh - 1)
+        metal = map_data.metal
+        out[:, 2] = metal[mz, mx].astype(np.float32) / 255.0
+        acc = np.zeros(n, dtype=np.float32)
+        for dz in (-1, 0, 1):
+            sz = np.clip(mz + dz, 0, mh - 1)
+            for dx in (-1, 0, 1):
+                sx = np.clip(mx + dx, 0, mw - 1)
+                acc += metal[sz, sx].astype(np.float32)
+        out[:, 3] = acc / (9.0 * 255.0)
+    return out
+
+
+def build_order_features(units: np.ndarray, game: GameMeta) -> np.ndarray:
+    """Per-unit queue length plus active order target position flags/offsets."""
+    n = len(units)
+    out = np.zeros((n, 7), dtype=np.float32)
+    if n == 0 or "order_queue_count" not in units.dtype.names:
+        return out
+    map_w = max(game.map_width, 1.0)
+    map_h = max(game.map_height, 1.0)
+    queue = units["order_queue_count"].astype(np.float32)
+    kind = units["order_target_kind"].astype(np.int64)
+    valid = kind != 0
+    tx = units["order_target_x"].astype(np.float32)
+    tz = units["order_target_z"].astype(np.float32)
+    ux = units["x"].astype(np.float32)
+    uz = units["z"].astype(np.float32)
+    out[:, 0] = np.minimum(queue, 8.0) / 8.0
+    out[:, 1] = valid.astype(np.float32)
+    out[:, 2] = (kind == 2).astype(np.float32)
+    out[:, 3] = np.where(valid, np.clip(tx / map_w, 0.0, 1.0), 0.0)
+    out[:, 4] = np.where(valid, np.clip(tz / map_h, 0.0, 1.0), 0.0)
+    out[:, 5] = np.where(valid, np.clip((tx - ux) / map_w, -2.0, 2.0), 0.0)
+    out[:, 6] = np.where(valid, np.clip((tz - uz) / map_h, -2.0, 2.0), 0.0)
+    return out
+
+
+def build_order_ids(units: np.ndarray, game: GameMeta, command_to_id: Dict[str, int]) -> np.ndarray:
+    n = len(units)
+    out = np.zeros((n, UNIT_ORDER_SLOTS), dtype=np.int64)
+    if n == 0 or "order_queue_count" not in units.dtype.names:
+        return out
+    for i, unit in enumerate(units):
+        count = min(int(unit["order_queue_count"]), UNIT_ORDER_SLOTS)
+        for slot in range(count):
+            cmd_id = int(unit["order_cmd_ids"][slot])
+            flags = int(unit["order_slot_flags"][slot])
+            token = command_token(cmd_id, game, flags)
+            out[i, slot] = command_to_id.get(token, 0)
+    return out
+
+
+def _priority_sort_units(
+    units: np.ndarray,
+    max_units: int,
+    commander_def_ids: Optional[set] = None,
+) -> np.ndarray:
     if len(units) <= max_units:
         return units
     selected = (units["flags"] & FLAG_SELECTED) != 0
     relation = units["relation"]
-    # Keep selected units, then own/allied units, then enemies/neutrals.
-    key = np.where(selected, 0, np.where(relation == 0, 1, np.where(relation == 1, 2, 3)))
+    if commander_def_ids:
+        is_commander = np.isin(units["unit_def_id"].astype(np.int64), list(commander_def_ids))
+    else:
+        is_commander = np.zeros(len(units), dtype=bool)
+    # Commanders first, then selected units, then own/allied, then enemies/neutrals.
+    key = np.where(
+        is_commander, 0,
+        np.where(selected, 1, np.where(relation == 0, 2, np.where(relation == 1, 3, 4))),
+    )
     order = np.argsort(key, kind="stable")[:max_units]
     return units[order]
 
 
-def build_unit_features(units: np.ndarray, game: GameMeta, static_table: Optional[np.ndarray] = None) -> np.ndarray:
+def build_unit_features(
+    units: np.ndarray,
+    game: GameMeta,
+    static_table: Optional[np.ndarray] = None,
+    map_data: Optional[GameMap] = None,
+) -> np.ndarray:
     n = len(units)
     feats = np.zeros((n, UNIT_FEATURE_DIM), dtype=np.float32)
     if n == 0:
@@ -143,6 +336,21 @@ def build_unit_features(units: np.ndarray, game: GameMeta, static_table: Optiona
             feats[i, col + 7] = 1.0 if ud.can_attack else 0.0
     col += 8
 
+    # Terrain at unit position: normalized height, slope, metal, local metal.
+    feats[:, col:col + 4] = build_terrain_features(units, game, map_data)
+    col += 4
+
+    # Active/queued command state: queue size + active order target.
+    feats[:, col:col + 7] = build_order_features(units, game)
+    col += 7
+
+    # Commanders are always explicitly marked so they remain distinguishable.
+    def_ids = units["unit_def_id"].astype(np.int64)
+    for i, def_id in enumerate(def_ids):
+        ud = game.unit_defs.get(int(def_id))
+        feats[i, col] = 1.0 if (ud is not None and ud.is_commander) else 0.0
+    col += 1
+
     assert col == UNIT_FEATURE_DIM
     return feats
 
@@ -177,6 +385,10 @@ class ReplayCommandDataset(Dataset):
         self.history_steps = max(0, int(history_steps))
 
         self._game_table_cache: Dict[Path, Tuple[np.ndarray, np.ndarray, int]] = {}
+        self._map_data_cache: Dict[Path, Optional[GameMap]] = {}
+        self._map_tokens_cache: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
+        self._build_features_cache: Dict[Path, Dict[int, np.ndarray]] = {}
+        self._commander_defs_cache: Dict[Path, set] = {}
         self._sequence_lookup: Dict[Path, Dict[int, SampleIndex]] = {}
         self._command_sequences: Dict[Path, List[int]] = {}
         source = all_samples if all_samples is not None else samples
@@ -209,6 +421,39 @@ class ReplayCommandDataset(Dataset):
             self._game_table_cache[game.game_dir] = cached
         return cached
 
+    def _map_data(self, game: GameMeta) -> Optional[GameMap]:
+        key = game.game_dir
+        if key not in self._map_data_cache:
+            self._map_data_cache[key] = load_game_map(game)
+        return self._map_data_cache[key]
+
+    def _map_tokens(self, game: GameMeta) -> Tuple[np.ndarray, np.ndarray]:
+        key = game.game_dir
+        cached = self._map_tokens_cache.get(key)
+        if cached is None:
+            cached = build_map_tokens(game, self._map_data(game))
+            self._map_tokens_cache[key] = cached
+        return cached
+
+    def _commander_defs(self, game: GameMeta) -> set:
+        key = game.game_dir
+        cached = self._commander_defs_cache.get(key)
+        if cached is None:
+            cached = {uid for uid, ud in game.unit_defs.items() if ud.is_commander}
+            self._commander_defs_cache[key] = cached
+        return cached
+
+    def _build_features_for_def(self, game: GameMeta, def_id: int) -> Optional[np.ndarray]:
+        key = game.game_dir
+        table = self._build_features_cache.get(key)
+        if table is None:
+            table = {
+                uid: compute_build_features(ud)
+                for uid, ud in game.unit_defs.items()
+            }
+            self._build_features_cache[key] = table
+        return table.get(int(def_id))
+
     def __len__(self) -> int:
         return len(self.samples)
 
@@ -217,7 +462,8 @@ class ReplayCommandDataset(Dataset):
         game = sample_index.game
         raw = read_sample(sample_index)
 
-        units = _priority_sort_units(raw["units"], self.max_units)
+        map_data = self._map_data(game)
+        units = _priority_sort_units(raw["units"], self.max_units, self._commander_defs(game))
         n_units = len(units)
         vocab_table, static_table, max_def_id = self._game_table(game)
 
@@ -225,10 +471,11 @@ class ReplayCommandDataset(Dataset):
             raw_def_ids = units["unit_def_id"].astype(np.int64)
             safe_def_ids = np.clip(raw_def_ids, 0, max_def_id)
             unit_def_ids = vocab_table[safe_def_ids].astype(np.int64)
-            unit_features = build_unit_features(units, game, static_table)
         else:
             unit_def_ids = np.zeros(0, dtype=np.int64)
-            unit_features = build_unit_features(units, game, static_table)
+        unit_features = build_unit_features(units, game, static_table, map_data)
+        unit_order_ids = build_order_ids(units, game, self.command_to_id)
+        map_features, map_mask = self._map_tokens(game)
         global_features = build_global_features(raw["resources"], game)
 
         k = self.max_commands
@@ -237,6 +484,8 @@ class ReplayCommandDataset(Dataset):
         target_xy_valid = np.zeros(k, dtype=bool)
         target_unit_index = np.zeros(k, dtype=np.int64)
         target_unit_valid = np.zeros(k, dtype=bool)
+        target_build_features = np.zeros((k, BUILD_FEATURE_DIM), dtype=np.float32)
+        target_build_valid = np.zeros(k, dtype=bool)
 
         unit_id_to_idx = {int(u["unit_id"]): i for i, u in enumerate(units)}
         map_w = max(game.map_width, 1.0)
@@ -245,6 +494,13 @@ class ReplayCommandDataset(Dataset):
         for slot, command in enumerate(raw["commands"][:k]):
             token = sample_index.command_tokens[slot] if slot < len(sample_index.command_tokens) else NOOP_TOKEN
             command_classes[slot] = self.command_to_id.get(token, 0)
+
+            cmd_id = int(command["cmd_id"])
+            if cmd_id < 0:
+                build_feat = self._build_features_for_def(game, -cmd_id)
+                if build_feat is not None:
+                    target_build_features[slot] = build_feat
+                    target_build_valid[slot] = True
 
             target_unit_id = int(command["target_unit_id"])
             if target_unit_id >= 0 and target_unit_id in unit_id_to_idx:
@@ -260,18 +516,24 @@ class ReplayCommandDataset(Dataset):
         result = {
             "unit_def_ids": torch.from_numpy(unit_def_ids),
             "unit_features": torch.from_numpy(unit_features),
+            "unit_order_ids": torch.from_numpy(unit_order_ids),
+            "map_features": torch.from_numpy(map_features),
+            "map_mask": torch.from_numpy(map_mask),
             "global_features": torch.from_numpy(global_features),
             "command_classes": torch.from_numpy(command_classes),
             "target_xy": torch.from_numpy(target_xy),
             "target_xy_valid": torch.from_numpy(target_xy_valid),
             "target_unit_index": torch.from_numpy(target_unit_index),
             "target_unit_valid": torch.from_numpy(target_unit_valid),
+            "target_build_features": torch.from_numpy(target_build_features),
+            "target_build_valid": torch.from_numpy(target_build_valid),
         }
 
         if self.history_steps > 0:
             H = self.history_steps
             hist_ids = np.zeros((H, self.max_units), dtype=np.int64)
             hist_feats = np.zeros((H, self.max_units, UNIT_FEATURE_DIM), dtype=np.float32)
+            hist_orders = np.zeros((H, self.max_units, UNIT_ORDER_SLOTS), dtype=np.int64)
             hist_mask = np.zeros((H, self.max_units), dtype=bool)
             hist_glob = np.zeros((H, GLOBAL_FEATURE_DIM), dtype=np.float32)
             hist_actions = np.zeros(H, dtype=np.int64)
@@ -291,14 +553,16 @@ class ReplayCommandDataset(Dataset):
                     continue
                 prev_raw = read_sample(prev_idx)
                 prev_game = prev_idx.game
-                prev_units = _priority_sort_units(prev_raw["units"], self.max_units)
+                prev_map_data = self._map_data(prev_game)
+                prev_units = _priority_sort_units(prev_raw["units"], self.max_units, self._commander_defs(prev_game))
                 prev_n = len(prev_units)
                 if prev_n > 0:
                     prev_vocab, prev_static, prev_max_def = self._game_table(prev_game)
                     prev_def_ids = prev_units["unit_def_id"].astype(np.int64)
                     prev_safe = np.clip(prev_def_ids, 0, prev_max_def)
                     hist_ids[slot, :prev_n] = prev_vocab[prev_safe]
-                    hist_feats[slot, :prev_n] = build_unit_features(prev_units, prev_game, prev_static)
+                    hist_feats[slot, :prev_n] = build_unit_features(prev_units, prev_game, prev_static, prev_map_data)
+                    hist_orders[slot, :prev_n] = build_order_ids(prev_units, prev_game, self.command_to_id)
                     hist_mask[slot, :prev_n] = True
                 hist_glob[slot] = build_global_features(prev_raw["resources"], prev_game)
                 if prev_idx.command_tokens:
@@ -317,6 +581,7 @@ class ReplayCommandDataset(Dataset):
             result.update({
                 "history_unit_def_ids": torch.from_numpy(hist_ids),
                 "history_unit_features": torch.from_numpy(hist_feats),
+                "history_unit_order_ids": torch.from_numpy(hist_orders),
                 "history_unit_mask": torch.from_numpy(hist_mask),
                 "history_global_features": torch.from_numpy(hist_glob),
                 "history_action_classes": torch.from_numpy(hist_actions),
@@ -334,6 +599,7 @@ def collate_samples(batch: List[dict]) -> dict:
 
     unit_def_ids = torch.zeros((batch_size, max_units), dtype=torch.long)
     unit_features = torch.zeros((batch_size, max_units, UNIT_FEATURE_DIM), dtype=torch.float32)
+    unit_order_ids = torch.zeros((batch_size, max_units, UNIT_ORDER_SLOTS), dtype=torch.long)
     unit_mask = torch.zeros((batch_size, max_units), dtype=torch.bool)
 
     for i, item in enumerate(batch):
@@ -342,6 +608,7 @@ def collate_samples(batch: List[dict]) -> dict:
             continue
         unit_def_ids[i, :n] = item["unit_def_ids"]
         unit_features[i, :n] = item["unit_features"]
+        unit_order_ids[i, :n] = item["unit_order_ids"]
         unit_mask[i, :n] = True
 
     def stack(key: str, dtype: torch.dtype) -> torch.Tensor:
@@ -351,18 +618,24 @@ def collate_samples(batch: List[dict]) -> dict:
         "unit_def_ids": unit_def_ids,
         "unit_features": unit_features,
         "unit_mask": unit_mask,
+        "unit_order_ids": unit_order_ids,
+        "map_features": stack("map_features", torch.float32),
+        "map_mask": stack("map_mask", torch.bool),
         "global_features": stack("global_features", torch.float32),
         "command_classes": stack("command_classes", torch.long),
         "target_xy": stack("target_xy", torch.float32),
         "target_xy_valid": stack("target_xy_valid", torch.bool),
         "target_unit_index": stack("target_unit_index", torch.long),
         "target_unit_valid": stack("target_unit_valid", torch.bool),
+        "target_build_features": stack("target_build_features", torch.float32),
+        "target_build_valid": stack("target_build_valid", torch.bool),
     }
 
     if "history_unit_def_ids" in batch[0]:
         result.update({
             "history_unit_def_ids": stack("history_unit_def_ids", torch.long),
             "history_unit_features": stack("history_unit_features", torch.float32),
+            "history_unit_order_ids": stack("history_unit_order_ids", torch.long),
             "history_unit_mask": stack("history_unit_mask", torch.bool),
             "history_global_features": stack("history_global_features", torch.float32),
             "history_action_classes": stack("history_action_classes", torch.long),
@@ -490,8 +763,19 @@ def compute_losses(outputs: dict, batch: dict, args, command_weights: Optional[t
         flat_targets = batch["target_unit_index"][unit_valid]
         unit_loss = F.cross_entropy(flat_logits, flat_targets)
 
-    total = cmd_loss + args.xy_loss_weight * xy_loss + args.unit_loss_weight * unit_loss
-    return total, cmd_loss, xy_loss, unit_loss
+    build_pred = outputs.get("build_features")
+    build_valid = batch["target_build_valid"]
+    build_loss = cmd_loss.sum() * 0.0
+    if build_pred is not None and build_valid.any():
+        build_loss = F.smooth_l1_loss(build_pred[build_valid], batch["target_build_features"][build_valid])
+
+    total = (
+        cmd_loss
+        + args.xy_loss_weight * xy_loss
+        + args.unit_loss_weight * unit_loss
+        + getattr(args, "build_loss_weight", 10.0) * build_loss
+    )
+    return total, cmd_loss, xy_loss, unit_loss, build_loss
 
 
 def _format_seconds(seconds: float) -> str:
@@ -502,7 +786,16 @@ def _format_seconds(seconds: float) -> str:
 
 
 class BatchProgress:
-    """Minimal per-batch progress bar (no external dependency)."""
+    """ANSI-colored per-batch progress bar on TTYs; plain lines when redirected."""
+
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    CYAN = "\033[36m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    MAGENTA = "\033[35m"
+    BLUE = "\033[34m"
 
     def __init__(self, total: int, desc: str, width: int = 24, stream=None):
         self.total = max(0, int(total))
@@ -510,8 +803,15 @@ class BatchProgress:
         self.width = width
         self.stream = stream if stream is not None else sys.stdout
         self.is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        self.use_color = self.is_tty and not os.environ.get("NO_COLOR")
         self.start = time.time()
         self.last_line = ""
+
+    def _paint(self, text: str, color: str, bold: bool = False) -> str:
+        if not self.use_color:
+            return text
+        prefix = (self.BOLD if bold else "") + color
+        return f"{prefix}{text}{self.RESET}"
 
     def update(self, batch: int, loss: float) -> None:
         elapsed = max(1e-6, time.time() - self.start)
@@ -519,24 +819,47 @@ class BatchProgress:
         fraction = (batch / self.total) if self.total else 1.0
         fraction = max(0.0, min(1.0, fraction))
         filled = int(round(self.width * fraction))
-        bar = "#" * filled + "-" * (self.width - filled)
         remaining = max(0, self.total - batch)
         eta = (remaining / rate) if rate > 0 else 0.0
-        line = (
-            f"[aitrain] {self.desc} [{bar}] {batch}/{self.total} "
-            f"{fraction * 100:5.1f}% loss={loss:.4f} {rate:5.1f} batch/s "
-            f"eta {_format_seconds(eta)}"
-        )
-        self.last_line = line
-        if self.is_tty:
-            self.stream.write("\r\033[K" + line)
+        pct = f"{fraction * 100:5.1f}%"
+        if self.use_color:
+            fill_color = self.GREEN if fraction >= 0.99 else (self.BLUE if fraction >= 0.5 else self.CYAN)
+            bar = (
+                self._paint("█" * filled, fill_color)
+                + self._paint("░" * (self.width - filled), self.DIM + self.BLUE)
+            )
+            desc = self._paint(self.desc, self.CYAN, bold=True)
+            counts = self._paint(f"{batch}/{self.total}", self.YELLOW)
+            pct_text = self._paint(pct, self.GREEN if fraction >= 0.99 else self.CYAN)
+            loss_text = self._paint(f"loss={loss:.4f}", self.MAGENTA)
+            rate_text = self._paint(f"{rate:5.1f} batch/s", self.BLUE)
+            eta_text = self._paint(f"eta {_format_seconds(eta)}", self.DIM + self.CYAN)
+            plain_line = (
+                f"[aitrain] {self.desc} [{'#' * filled}{'-' * (self.width - filled)}] "
+                f"{batch}/{self.total} {pct} loss={loss:.4f} {rate:5.1f} batch/s eta {_format_seconds(eta)}"
+            )
+            colored_line = (
+                f"[aitrain] {desc} [{bar}] {counts} {pct_text} "
+                f"{loss_text} {rate_text} {eta_text}"
+            )
+            self.last_line = plain_line
+            display = colored_line
         else:
-            self.stream.write(line + "\n")
+            plain_line = (
+                f"[aitrain] {self.desc} [{'#' * filled}{'-' * (self.width - filled)}] "
+                f"{batch}/{self.total} {pct} loss={loss:.4f} {rate:5.1f} batch/s eta {_format_seconds(eta)}"
+            )
+            self.last_line = plain_line
+            display = plain_line
+        if self.is_tty:
+            self.stream.write("\r\033[K" + display)
+        else:
+            self.stream.write(display + "\n")
         self.stream.flush()
 
     def close(self) -> None:
         if self.is_tty:
-            self.stream.write("\r\033[K" + self.last_line + "\n")
+            self.stream.write("\n")
             self.stream.flush()
 
 
@@ -599,6 +922,8 @@ def run_epoch(model, loader, optimizer, device, args, command_weights, train: bo
     xy_count = 0
     unit_correct = 0
     unit_total = 0
+    build_abs_error = 0.0
+    build_count = 0
 
     for batch_index, batch in enumerate(loader):
         if args.max_batches and batch_index >= args.max_batches:
@@ -609,6 +934,7 @@ def run_epoch(model, loader, optimizer, device, args, command_weights, train: bo
             history_keys = (
                 "history_unit_def_ids",
                 "history_unit_features",
+                "history_unit_order_ids",
                 "history_unit_mask",
                 "history_global_features",
                 "history_action_classes",
@@ -622,9 +948,12 @@ def run_epoch(model, loader, optimizer, device, args, command_weights, train: bo
                     batch["unit_features"],
                     batch["unit_mask"],
                     batch["global_features"],
+                    unit_order_ids=batch["unit_order_ids"],
+                    map_features=batch["map_features"],
+                    map_mask=batch["map_mask"],
                     **history_kwargs,
                 )
-                loss, cmd_loss, xy_loss, unit_loss = compute_losses(outputs, batch, args, command_weights)
+                loss, cmd_loss, xy_loss, unit_loss, build_loss = compute_losses(outputs, batch, args, command_weights)
 
         if train:
             optimizer.zero_grad(set_to_none=True)
@@ -672,6 +1001,12 @@ def run_epoch(model, loader, optimizer, device, args, command_weights, train: bo
                 unit_correct += int((unit_pred == batch["target_unit_index"][unit_valid]).sum())
                 unit_total += int(unit_valid.sum())
 
+            build_valid = batch["target_build_valid"]
+            build_pred = outputs.get("build_features")
+            if build_pred is not None and build_valid.any():
+                build_abs_error += float((build_pred[build_valid] - batch["target_build_features"][build_valid]).abs().sum())
+                build_count += int(build_valid.sum()) * BUILD_FEATURE_DIM
+
     progress.close()
     metrics = {
         "loss": total_loss / max(1, total_batches),
@@ -682,6 +1017,7 @@ def run_epoch(model, loader, optimizer, device, args, command_weights, train: bo
         "command_recall": command_true_positive / max(1, command_total),
         "xy_mae": xy_abs_error / max(1, xy_count),
         "unit_acc": unit_correct / max(1, unit_total),
+        "build_mae": build_abs_error / max(1, build_count),
     }
     return metrics
 
@@ -716,6 +1052,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--xy-loss-weight", type=float, default=10.0)
     parser.add_argument("--unit-loss-weight", type=float, default=1.0)
+    parser.add_argument("--build-loss-weight", type=float, default=10.0,
+                        help="SmoothL1 loss weight for predicted build characteristics (default: 10.0)")
     parser.add_argument("--noop-weight", type=float, default=1.0,
                         help="Cross-entropy loss weight for the NOOP class (default 1.0)")
     parser.add_argument("--workers", type=int, default=4, help="DataLoader worker processes (default: 4)")
@@ -801,6 +1139,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for name, _idx in sorted(unit_vocab.items(), key=lambda item: item[1])
         if _idx >= 2
     ]
+
+    # Canonical build-characteristic vector per unit def name, used by the AI
+    # to match a predicted build intent to the closest buildable unit.
+    unit_build_features: Dict[str, List[float]] = {}
+    unit_commander: Dict[str, int] = {}
+    for game in games:
+        for ud in game.unit_defs.values():
+            if ud.name not in unit_build_features:
+                unit_build_features[ud.name] = compute_build_features(ud).tolist()
+                unit_commander[ud.name] = 1 if ud.is_commander else 0
 
     # Static 8-feature vector per unit def name (same formula as training input).
     unit_static: Dict[str, List[float]] = {}
@@ -916,8 +1264,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "resume checkpoint model config does not match current unit/command vocabularies; "
                 "use --no-resume or the original dataset"
             )
-        if config.unit_feature_dim != UNIT_FEATURE_DIM or config.global_feature_dim != GLOBAL_FEATURE_DIM:
-            raise RuntimeError("resume checkpoint feature dimensions do not match this training script")
+        if (
+            config.unit_feature_dim != UNIT_FEATURE_DIM
+            or config.global_feature_dim != GLOBAL_FEATURE_DIM
+            or getattr(config, "unit_order_slots", 0) != UNIT_ORDER_SLOTS
+            or getattr(config, "map_feature_dim", 0) != MAP_FEATURE_DIM
+            or getattr(config, "map_grid_size", 0) != MAP_GRID_SIZE
+            or getattr(config, "build_feature_dim", 0) != BUILD_FEATURE_DIM
+        ):
+            raise RuntimeError(
+                "resume checkpoint feature dimensions do not match this training script; "
+                "use --no-resume with re-extracted v2 data"
+            )
         print(
             f"[aitrain] using checkpoint architecture: d_model={config.d_model} "
             f"layers={config.num_encoder_layers}/{config.num_decoder_layers} "
@@ -937,6 +1295,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             dim_feedforward=args.dim_feedforward,
             dropout=args.dropout,
             history_steps=args.history,
+            unit_order_slots=UNIT_ORDER_SLOTS,
+            map_feature_dim=MAP_FEATURE_DIM,
+            map_grid_size=MAP_GRID_SIZE,
+            build_feature_dim=BUILD_FEATURE_DIM,
         )
     model = CommandTransformer(config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -1011,6 +1373,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"val_cmd_P={val_metrics.get('command_precision', float('nan')):.3f} "
                 f"val_cmd_R={val_metrics.get('command_recall', float('nan')):.3f} "
                 f"val_xy_mae={val_metrics.get('xy_mae', float('nan')):.4f} "
+                f"val_build_mae={val_metrics.get('build_mae', float('nan')):.4f} "
                 if val_metrics else "val_loss=n/a "
             )
             + f"time={elapsed:.1f}s"
@@ -1029,6 +1392,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "unit_dictionary": unit_dictionary,
             "unit_static": unit_static,
             "state_unit_token_to_unit_id": unit_token_to_unit_id,
+            "unit_build_features": unit_build_features,
+            "unit_commander": unit_commander,
+            "build_feature_dim": BUILD_FEATURE_DIM,
             "unknown_unit_token": UNK_UNIT_TOKEN,
             "unknown_unit_index": UNK_UNIT_INDEX,
             "build_command_unit_ids": {

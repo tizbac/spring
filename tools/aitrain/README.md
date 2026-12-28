@@ -62,12 +62,15 @@ no active non-spectator players, are skipped with a warning.
 ```
 dataset/<replay-stem>/
   meta.json
+  map.bin
   player_<num>_<name>/samples.bin
 ```
 
-`meta.json` contains the replay path/game id, map dimensions, winning ally
-teams, player/team information, and unit-definition metadata (names, health,
-cost, attack, build power, etc.).
+`meta.json` contains the replay path/game id, map dimensions/reference to
+`map.bin`, winning ally teams, player/team information, and unit-definition
+metadata (names, health, cost, attack, build power, movement/domain/factory,
+commander flag, etc.). `map.bin` stores the raw center heightmap and raw metal
+distribution map for the replay map.
 
 Each sample captured for a player contains:
 
@@ -81,14 +84,24 @@ Each sample captured for a player contains:
   - attack range and attack power;
   - build power and build progress;
   - flags: selected, can attack, being built, stunned, in LOS, in radar, builder;
+  - own-unit active/queued commands (up to 3): command ids, morph flags, queue
+    length, and the active command target kind/unit/position;
 - the `NETMSG_COMMAND` game commands received from that player during the
   following stride interval (the same commands stored in the replay):
   - command id (negative ids are build commands, `-unitDefId`);
   - options and up to 8 raw float params;
   - resolved target unit id and target position;
-  - selected unit ids at the time of the command.
+  - selected unit ids at the time of the command;
+  - command flags (bit 0 marks commands whose command description action is
+    `morph`, allowing canonical morph tokenization).
 
 A sample with zero commands is a no-command example.
+
+All build commands (`cmd_id < 0`) are tokenized as a single canonical `build`
+class; the specific target unit is learned as normalized build characteristics
+(14 features: mobile/land/air/water/factory/builder/can-attack, normalized
+attack range/power, health, metal/energy cost, speed, build power). Morph
+commands are tokenized as one canonical `morph` class across units.
 
 ### Binary sample format (`samples.bin`)
 
@@ -96,7 +109,7 @@ Little-endian, x86 layout:
 
 - File header (16 bytes):
   - `char magic[8] = "AITRAIN1"`
-  - `uint32 version = 1`
+  - `uint32 version = 2` (reader also accepts legacy v1 files)
   - `uint32 stride`
 - Repeated samples:
   - `int32 frame`
@@ -104,20 +117,35 @@ Little-endian, x86 layout:
   - `uint32 num_commands`
   - `float32 resources[8]` (metal, energy, metal storage, energy storage,
     metal income, energy income, metal pull, energy pull)
-  - `num_units` records of 64 bytes:
+  - `num_units` records of 96 bytes (64-byte v1 base + 32-byte v2 order block):
     - `int32 unit_id`, `int32 unit_def_id`
     - `uint8 relation`, `uint8 flags`, `uint16 reserved`
     - `float32 pos[3]`, `float32 vel[3]`
     - `float32 health`, `max_health`, `health_ratio`, `build_progress`,
       `attack_range`, `attack_power`, `build_power`
+    - `int32 order_cmd_ids[3]`, `int32 order_target_unit_id`,
+      `float32 order_target_pos[2]`
+    - `uint8 order_slot_flags[3]`, `uint8 order_queue_count`,
+      `uint8 order_target_kind`, `uint8 order_flags`, `uint16 reserved`
   - `num_commands` records:
-    - `int32 cmd_id`, `uint8 options`, `uint8 num_params`, `uint16 reserved`
+    - `int32 cmd_id`, `uint8 options`, `uint8 num_params`, `uint16 flags`
+      (flags bit 0 = morph command)
     - `float32 params[8]`
     - `int32 target_unit_id`, `float32 target_pos[3]`
     - `uint32 num_selected`, `int32 selected_unit_ids[num_selected]`
 
 Flags: bit 0 selected, bit 1 can attack, bit 2 being built, bit 3 stunned,
 bit 4 neutral, bit 5 in LOS, bit 6 in radar, bit 7 builder.
+`order_target_kind`: 0 none, 1 position, 2 unit. Order state is captured only
+for own units.
+
+### Map file (`map.bin`)
+
+Little-endian: `char magic[8] = "AITMAP01"`, `uint32 version = 1`,
+`uint32 height_width`, `uint32 height_height`, `uint32 metal_width`,
+`uint32 metal_height`, `float32 min_height`, `float32 max_height`, followed by
+`height_width * height_height` raw float32 center heights, then
+`metal_width * metal_height` raw uint8 metal distribution values.
 
 ## 3. Train the transformer
 
@@ -163,30 +191,33 @@ train/validation split (`--val-fraction`, seeded; whole games when several
 replays are present and that stays close to the requested fraction, otherwise
 a seeded sample split), and trains `CommandTransformer`:
 
-- encoder over a global resource token + visible unit tokens;
+- encoder over a global resource token + 16x16 map tokens (normalized cell
+  position, mean height, height range, metal mean/max/nonzero/rich fractions)
+  + visible unit tokens;
+- unit tokens use a unit-def embedding, 43 features (the original 31 plus
+  sampled height/slope/metal/local-metal, queue size/active-order target
+  features, and a commander flag), plus an embedding over up to 3 active/queued
+  command tokens per unit; commanders are also kept first when truncating units;
 - learned command-slot queries cross-attending the encoded state;
 - per-slot heads for:
-  - command class (class 0 = `NOOP`, so no-command and command-needed cases are
-    both trained directly),
+  - command class (class 0 = `NOOP`, plus canonical `build` and `morph`),
   - normalized target position,
-  - pointer over visible units for unit-targeted commands.
+  - pointer over visible units for unit-targeted commands,
+  - 14 normalized build characteristics for the canonical `build` command.
 
 History (`--history N`, default 4; `0` disables it) is a context of the last N
 **command-bearing decision states**: for every past sample where a command was
-issued, the model receives a pooled encoding of that state, the past command
-token and its target position. No-command decision frames are not added to the
-history ring; the history is chronological with padded invalid slots before the
-first commands. Old checkpoints without a `history_steps` field resume as
-stateless (`0`), so existing checkpoints remain compatible; start a fresh run
-(e.g. new `--out` or `--no-resume`) to train with history.
+issued, the model receives a pooled encoding of that state (including its
+active/queued order tokens), the past command token and its target position.
+No-command decision frames are not added to the history ring; the history is
+chronological with padded invalid slots before the first commands.
 
 Checkpoints (`best.pt` and `last.pt`) include the model config, vocabularies,
-the `unit_dictionary` mapping unit names to the game's unit-def ids (for Tech
-Annihilation, its unit id table; build command tokens are stored as
-`build:<unit-name>` so they stay stable across replays), plus
-`build_command_unit_ids` / `unit_id_commands` for converting a predicted build
-command token back to the signed Techa command id (`-unitDefId`), and training
-args.
+the `unit_dictionary` mapping unit names to the game's unit-def ids, the
+`unit_build_features` characteristic table and `unit_commander` flags, plus
+training args. Checkpoints from the old stateless/31-feature format are not
+compatible with the v2 feature dimensions; use `--no-resume` and re-extract
+input with the patched v2 engine.
 Unit positions and command target coordinates are normalized by each replay's
 map width/height (`x / map_width`, `z / map_height`) so maps of different sizes
 share the same coordinate representation; map dimensions are not model inputs.
@@ -221,15 +252,18 @@ python tools/aitrain/export_onnx.py \
 This writes `model.onnx`, `model_meta.json` and the engine-facing
 `model_meta.txt`. The ONNX graph has dynamic batch and `num_units` dimensions
 and is verified against PyTorch with ONNX Runtime when available. Inputs are
-`unit_def_ids`, `unit_features`, `unit_mask`, `global_features`; outputs are
-`command_logits`, `target_xy`, `target_unit_logits`.
+`unit_def_ids`, `unit_features`, `unit_mask`, `global_features`, plus
+`unit_order_ids`, `map_features`, `map_mask` and history variants; outputs are
+`command_logits`, `target_xy`, `target_unit_logits`, `build_features`.
 
 Put `model.onnx` and `model_meta.txt` inside the game files, e.g. at
 `models/aitrain/model.onnx` and `models/aitrain/model_meta.txt` in the game
 archive. The native Skirmish AI `AI/Skirmish/RecoilNeuralAI` loads both files
 from the game VFS via the AI callback (no external model path required), runs
-ONNX Runtime inference, decodes command tokens (build tokens map through the
-Tech Annihilation `unit_dictionary`), and issues unit commands.
+ONNX Runtime inference, decodes command tokens, and issues unit commands. A
+`build` token uses the predicted build-characteristics vector to pick the
+closest option among the builder's buildable units; `morph` scans the unit's
+supported commands for a morph command and issues it via a custom command.
 
 Build it with:
 

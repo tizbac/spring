@@ -31,33 +31,55 @@ def _get_mmap(path: Path) -> mmap.mmap:
 
 
 NOOP_TOKEN = "NOOP"
+BUILD_TOKEN = "build"
+MORPH_TOKEN = "morph"
 UNK_UNIT_TOKEN = "<UNK>"
 UNK_UNIT_INDEX = 1
 PAD_UNIT_INDEX = 0
 
-UNIT_DTYPE = np.dtype(
-    [
-        ("unit_id", "<i4"),
-        ("unit_def_id", "<i4"),
-        ("relation", "u1"),
-        ("flags", "u1"),
-        ("_pad", "<u2"),
-        ("x", "<f4"),
-        ("y", "<f4"),
-        ("z", "<f4"),
-        ("vx", "<f4"),
-        ("vy", "<f4"),
-        ("vz", "<f4"),
-        ("health", "<f4"),
-        ("max_health", "<f4"),
-        ("health_ratio", "<f4"),
-        ("build_progress", "<f4"),
-        ("attack_range", "<f4"),
-        ("attack_power", "<f4"),
-        ("build_power", "<f4"),
+CMD_FLAG_MORPH = 1 << 0
+UNIT_ORDER_SLOTS = 3
+MAP_BINARY_MAGIC = b"AITMAP01"
+_MAP_CACHE: Dict[Path, Optional["GameMap"]] = {}
+
+_UNIT_FIELDS_V1 = [
+    ("unit_id", "<i4"),
+    ("unit_def_id", "<i4"),
+    ("relation", "u1"),
+    ("flags", "u1"),
+    ("_pad", "<u2"),
+    ("x", "<f4"),
+    ("y", "<f4"),
+    ("z", "<f4"),
+    ("vx", "<f4"),
+    ("vy", "<f4"),
+    ("vz", "<f4"),
+    ("health", "<f4"),
+    ("max_health", "<f4"),
+    ("health_ratio", "<f4"),
+    ("build_progress", "<f4"),
+    ("attack_range", "<f4"),
+    ("attack_power", "<f4"),
+    ("build_power", "<f4"),
+]
+UNIT_DTYPE_V1 = np.dtype(_UNIT_FIELDS_V1)
+UNIT_DTYPE_V2 = np.dtype(
+    _UNIT_FIELDS_V1
+    + [
+        ("order_cmd_ids", "<i4", (UNIT_ORDER_SLOTS,)),
+        ("order_target_unit_id", "<i4"),
+        ("order_target_x", "<f4"),
+        ("order_target_z", "<f4"),
+        ("order_slot_flags", "u1", (UNIT_ORDER_SLOTS,)),
+        ("order_queue_count", "u1"),
+        ("order_target_kind", "u1"),
+        ("order_flags", "u1"),
+        ("order_reserved", "<u2"),
     ]
 )
-assert UNIT_DTYPE.itemsize == 64
+UNIT_DTYPE = UNIT_DTYPE_V2
+assert UNIT_DTYPE_V1.itemsize == 64
+assert UNIT_DTYPE_V2.itemsize == 96
 
 SAMPLE_HEADER = struct.Struct("<iII8f")  # frame, num_units, num_commands, 8 resources
 SAMPLE_HEADER_SIZE = SAMPLE_HEADER.size  # 44
@@ -93,6 +115,13 @@ class UnitDefInfo:
     attack_power: float = 0.0
     xsize: int = 1
     zsize: int = 1
+    can_move: bool = False
+    can_fly: bool = False
+    float_on_water: bool = False
+    can_submerge: bool = False
+    is_factory: bool = False
+    is_commander: bool = False
+    speed: float = 0.0
 
 
 @dataclass
@@ -116,11 +145,24 @@ class GameMeta:
     winning_ally_teams: List[int]
     players: List[PlayerInfo]
     unit_defs: Dict[int, UnitDefInfo]
+    map_file: str = ""
     raw: dict = field(default_factory=dict)
 
     @property
     def name(self) -> str:
         return self.game_dir.name
+
+
+@dataclass
+class GameMap:
+    heights: np.ndarray          # raw center heightmap, shape [height_height, height_width]
+    metal: np.ndarray            # raw metal distribution bytes, shape [metal_height, metal_width]
+    min_height: float
+    max_height: float
+    height_width: int
+    height_height: int
+    metal_width: int
+    metal_height: int
 
 
 @dataclass
@@ -135,6 +177,7 @@ class SampleIndex:
     command_tokens: Tuple[str, ...] = ()
     seq_index: int = 0
     partial: bool = False
+    format_version: int = 1
 
 
 def load_game_meta(game_dir: Path) -> GameMeta:
@@ -163,6 +206,13 @@ def load_game_meta(game_dir: Path) -> GameMeta:
             attack_power=float(ud.get("attack_power", 0.0)),
             xsize=int(ud.get("xsize", 1)),
             zsize=int(ud.get("zsize", 1)),
+            can_move=bool(ud.get("can_move", False)),
+            can_fly=bool(ud.get("can_fly", False)),
+            float_on_water=bool(ud.get("float_on_water", False)),
+            can_submerge=bool(ud.get("can_submerge", False)),
+            is_factory=bool(ud.get("is_factory", False)),
+            is_commander=bool(ud.get("is_commander", False)),
+            speed=float(ud.get("speed", 0.0)),
         )
 
     players = [
@@ -188,6 +238,7 @@ def load_game_meta(game_dir: Path) -> GameMeta:
         winning_ally_teams=[int(x) for x in raw.get("winning_ally_teams", [])],
         players=players,
         unit_defs=unit_defs,
+        map_file=str(map_info.get("file", "")),
         raw=raw,
     )
 
@@ -212,13 +263,62 @@ def discover_games(data_roots: Sequence[os.PathLike | str]) -> List[GameMeta]:
     return games
 
 
-def command_token(cmd_id: int, meta: GameMeta) -> str:
+def load_game_map(game: GameMeta) -> Optional[GameMap]:
+    """Load the static map binary (heightmap + raw metal distribution)."""
+    if not game.map_file:
+        return None
+    path = game.game_dir / game.map_file
+    if path in _MAP_CACHE:
+        return _MAP_CACHE[path]
+    if not path.is_file():
+        _MAP_CACHE[path] = None
+        return None
+    try:
+        data = path.read_bytes()
+        header_fmt = struct.Struct("<8sIIIIIff")
+        if len(data) < header_fmt.size:
+            _MAP_CACHE[path] = None
+            return None
+        magic, version, hw, hh, mw, mh, min_h, max_h = header_fmt.unpack_from(data, 0)
+        if magic != MAP_BINARY_MAGIC or version != 1:
+            _MAP_CACHE[path] = None
+            return None
+        height_bytes = int(hw) * int(hh) * 4
+        metal_bytes = int(mw) * int(mh)
+        if len(data) < header_fmt.size + height_bytes + metal_bytes:
+            _MAP_CACHE[path] = None
+            return None
+        heights = np.frombuffer(
+            data, dtype="<f4", count=int(hw) * int(hh),
+            offset=header_fmt.size,
+        ).astype(np.float32, copy=True).reshape((int(hh), int(hw)))
+        metal = np.frombuffer(
+            data, dtype="u1", count=int(mw) * int(mh),
+            offset=header_fmt.size + height_bytes,
+        ).astype(np.uint8, copy=True).reshape((int(mh), int(mw)))
+        result = GameMap(
+            heights=heights,
+            metal=metal,
+            min_height=float(min_h),
+            max_height=float(max_h),
+            height_width=int(hw),
+            height_height=int(hh),
+            metal_width=int(mw),
+            metal_height=int(mh),
+        )
+    except Exception:
+        result = None
+    _MAP_CACHE[path] = result
+    return result
+
+
+def command_token(cmd_id: int, meta: GameMeta, flags: int = 0) -> str:
+    if flags & CMD_FLAG_MORPH:
+        return MORPH_TOKEN
     if cmd_id < 0:
-        unit_def_id = -cmd_id
-        ud = meta.unit_defs.get(unit_def_id)
-        if ud is not None:
-            return f"build:{ud.name}"
-        return f"build_def:{unit_def_id}"
+        # All build commands collapse into one canonical class; the exact
+        # build target is represented by predicted build characteristics.
+        return BUILD_TOKEN
     return f"cmd:{cmd_id}"
 
 
@@ -241,8 +341,13 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
             if magic != b"AITRAIN1":
                 return [], observed_tokens
             version, _stride = struct.unpack_from("<II", data, 8)
-            if version != 1:
+            if version == 1:
+                unit_dtype = UNIT_DTYPE_V1
+            elif version == 2:
+                unit_dtype = UNIT_DTYPE_V2
+            else:
                 return [], observed_tokens
+            unit_size = unit_dtype.itemsize
 
             pos = 16
             while pos < file_size:
@@ -254,9 +359,9 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
                 seq_index = len(indices)
                 frame, header_units, header_commands = struct.unpack_from("<iII", data, pos)
                 units_offset = pos + SAMPLE_HEADER_SIZE
-                units_bytes = int(header_units) * UNIT_DTYPE.itemsize
+                units_bytes = int(header_units) * unit_size
                 available_units_bytes = max(0, min(units_bytes, file_size - units_offset))
-                complete_units = available_units_bytes // UNIT_DTYPE.itemsize
+                complete_units = available_units_bytes // unit_size
                 partial = False
 
                 if complete_units < int(header_units):
@@ -266,7 +371,7 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
                     tokens: Tuple[str, ...] = ()
                     actual_units = int(complete_units)
                     actual_commands = 0
-                    next_pos = units_offset + complete_units * UNIT_DTYPE.itemsize
+                    next_pos = units_offset + complete_units * unit_size
                 else:
                     units_end = units_offset + units_bytes
                     actual_units = int(header_units)
@@ -279,7 +384,7 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
                         if cmd_pos + COMMAND_FIXED_SIZE > file_size:
                             truncated_commands = True
                             break
-                        cmd_id, _opts, _nparams, _pad, _p0, _p1, _p2, _p3, _p4, _p5, _p6, _p7, _target_unit, _tx, _ty, _tz, n_selected = COMMAND_FIXED.unpack_from(data, cmd_pos)
+                        cmd_id, _opts, _nparams, cmd_flags, _p0, _p1, _p2, _p3, _p4, _p5, _p6, _p7, _target_unit, _tx, _ty, _tz, n_selected = COMMAND_FIXED.unpack_from(data, cmd_pos)
                         if n_selected < 0:
                             truncated_commands = True
                             break
@@ -289,7 +394,7 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
                             break
                         cmd_pos = cmd_end
                         actual_commands += 1
-                        tokens_list.append(command_token(int(cmd_id), meta))
+                        tokens_list.append(command_token(int(cmd_id), meta, int(cmd_flags)))
                     tokens = tuple(tokens_list)
                     next_pos = cmd_pos
                     if truncated_commands or actual_commands < int(header_commands):
@@ -311,6 +416,7 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
                         command_tokens=tokens,
                         seq_index=seq_index,
                         partial=partial,
+                        format_version=version,
                     )
                 )
 
@@ -371,15 +477,24 @@ def read_sample(index: SampleIndex) -> dict:
     num_commands = int(index.num_commands)
     resources = np.frombuffer(data, dtype="<f4", count=8, offset=offset + 12).copy()
     units_offset = offset + SAMPLE_HEADER_SIZE
-    units = np.frombuffer(data, dtype=UNIT_DTYPE, count=num_units, offset=units_offset).copy()
+    if index.format_version == 1:
+        src = np.frombuffer(data, dtype=UNIT_DTYPE_V1, count=num_units, offset=units_offset)
+        units = np.zeros(num_units, dtype=UNIT_DTYPE_V2)
+        for name in UNIT_DTYPE_V1.names:
+            units[name] = src[name]
+        units["order_target_unit_id"] = -1
+    else:
+        units = np.frombuffer(data, dtype=UNIT_DTYPE_V2, count=num_units, offset=units_offset).copy()
+    source_unit_size = UNIT_DTYPE_V1.itemsize if index.format_version == 1 else UNIT_DTYPE_V2.itemsize
 
     commands = []
-    pos = units_offset + num_units * UNIT_DTYPE.itemsize
+    pos = units_offset + num_units * source_unit_size
     for _ in range(num_commands):
         unpacked = COMMAND_FIXED.unpack_from(data, pos)
         cmd_id = int(unpacked[0])
         options = int(unpacked[1])
         nparams = int(unpacked[2])
+        cmd_flags = int(unpacked[3])
         params = list(unpacked[4:12])
         target_unit_id = int(unpacked[12])
         target_pos = [float(unpacked[13]), float(unpacked[14]), float(unpacked[15])]
@@ -392,6 +507,7 @@ def read_sample(index: SampleIndex) -> dict:
                 "cmd_id": cmd_id,
                 "options": options,
                 "num_params": nparams,
+                "flags": cmd_flags,
                 "params": params,
                 "target_unit_id": target_unit_id,
                 "target_pos": target_pos,

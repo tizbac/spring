@@ -12,6 +12,7 @@
 #include "Game/Players/Player.h"
 #include "Game/Players/PlayerHandler.h"
 #include "Game/SelectedUnitsHandler.h"
+#include "Map/MetalMap.h"
 #include "Map/ReadMap.h"
 #include "Net/GameServer.h"
 #include "Sim/Misc/GlobalConstants.h"
@@ -21,6 +22,7 @@
 #include "Sim/Units/UnitDef.h"
 #include "Sim/Units/UnitDefHandler.h"
 #include "Sim/Units/UnitHandler.h"
+#include "Sim/Units/CommandAI/CommandAI.h"
 #include "Sim/Weapons/WeaponDef.h"
 #include "System/Config/ConfigHandler.h"
 #include "System/FileSystem/FileSystem.h"
@@ -106,6 +108,30 @@ float UnitWeaponDamage(const UnitDef* ud)
 	return best;
 }
 
+bool CommandDescriptionIsMorph(const CCommandAI* cai, int cmdId)
+{
+	if (cai == nullptr)
+		return false;
+
+	for (const SCommandDescription* desc: cai->GetPossibleCommands()) {
+		if (desc == nullptr || desc->id != cmdId)
+			continue;
+		if (desc->action == "morph" || desc->action.find("morph") != std::string::npos)
+			return true;
+	}
+	return false;
+}
+
+bool CommandIsMorphForUnits(const std::vector<int>& selectedUnitIds, int cmdId)
+{
+	for (const int unitId: selectedUnitIds) {
+		const CUnit* unit = unitHandler.GetUnit(unitId);
+		if (unit != nullptr && CommandDescriptionIsMorph(unit->commandAI, cmdId))
+			return true;
+	}
+	return false;
+}
+
 } // namespace
 
 
@@ -175,8 +201,51 @@ void CAIDataset::WriteHeader(std::ofstream& out, int stride)
 {
 	static constexpr char magic[8] = {'A', 'I', 'T', 'R', 'A', 'I', 'N', '1'};
 	out.write(magic, sizeof(magic));
-	WriteU32(out, 1);
+	WriteU32(out, 2);
 	WriteU32(out, (uint32_t)stride);
+}
+
+void CAIDataset::WriteMapFile(const std::string& path)
+{
+	const int heightW = mapDims.mapx;
+	const int heightH = mapDims.mapy;
+	const int metalW = metalMap.GetSizeX();
+	const int metalH = metalMap.GetSizeZ();
+	const float* heights = (readMap != nullptr) ? readMap->GetCenterHeightMapSynced() : nullptr;
+	const unsigned char* metal = metalMap.GetDistributionMap();
+
+	std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
+	if (!out.is_open()) {
+		LOG_L(L_WARNING, "[AIDataset] could not open map file \"%s\"", path.c_str());
+		return;
+	}
+
+	float minHeight = 0.0f;
+	float maxHeight = 0.0f;
+	if (heights != nullptr && heightW > 0 && heightH > 0) {
+		minHeight = heights[0];
+		maxHeight = heights[0];
+		for (int i = 1; i < heightW * heightH; ++i) {
+			minHeight = std::min(minHeight, heights[i]);
+			maxHeight = std::max(maxHeight, heights[i]);
+		}
+	}
+
+	static constexpr char magic[8] = {'A', 'I', 'T', 'M', 'A', 'P', '0', '1'};
+	out.write(magic, sizeof(magic));
+	WriteU32(out, 1);
+	WriteU32(out, (uint32_t)std::max(0, heightW));
+	WriteU32(out, (uint32_t)std::max(0, heightH));
+	WriteU32(out, (uint32_t)std::max(0, metalW));
+	WriteU32(out, (uint32_t)std::max(0, metalH));
+	WriteF32(out, minHeight);
+	WriteF32(out, maxHeight);
+
+	if (heights != nullptr && heightW > 0 && heightH > 0)
+		out.write(reinterpret_cast<const char*>(heights), sizeof(float) * (size_t)heightW * heightH);
+
+	if (metal != nullptr && metalW > 0 && metalH > 0)
+		out.write(reinterpret_cast<const char*>(metal), (size_t)metalW * metalH);
 }
 
 void CAIDataset::WriteSample(std::ofstream& out, const SampleRecord& sample)
@@ -207,13 +276,25 @@ void CAIDataset::WriteSample(std::ofstream& out, const SampleRecord& sample)
 		WriteF32(out, u.attackRange);
 		WriteF32(out, u.attackPower);
 		WriteF32(out, u.buildPower);
+
+		for (int i = 0; i < UNIT_ORDER_SLOTS; ++i)
+			WriteI32(out, u.orderCmdIds[i]);
+		WriteI32(out, u.orderTargetUnitId);
+		WriteF32(out, u.orderTargetPos[0]);
+		WriteF32(out, u.orderTargetPos[1]);
+		for (int i = 0; i < UNIT_ORDER_SLOTS; ++i)
+			WriteU8(out, u.orderSlotFlags[i]);
+		WriteU8(out, u.orderQueueCount);
+		WriteU8(out, u.orderTargetKind);
+		WriteU8(out, u.orderFlags);
+		WriteU16(out, u.orderReserved);
 	}
 
 	for (const CommandRecord& c: sample.commands) {
 		WriteI32(out, c.cmdId);
 		WriteU8(out, c.options);
 		WriteU8(out, c.numParams);
-		WriteU16(out, 0);
+		WriteU16(out, c.flags);
 
 		for (unsigned int i = 0; i < MAX_COMMAND_PARAMS; ++i)
 			WriteF32(out, c.params[i]);
@@ -244,13 +325,18 @@ void CAIDataset::WriteMetaJson(
 	}
 
 	out << "{\n";
-	out << "  \"format\": \"aitrain-v1\",\n";
+	out << "  \"format\": \"aitrain-v2\",\n";
 	out << "  \"replay\": \"" << JsonEscape(replayPath) << "\",\n";
 	out << "  \"game_id\": \"" << JsonEscape(gameIdHex) << "\",\n";
 	out << "  \"stride\": " << stride << ",\n";
 	out << "  \"map\": {\n";
 	out << "    \"width\": " << (mapDims.mapx * SQUARE_SIZE) << ",\n";
-	out << "    \"height\": " << (mapDims.mapy * SQUARE_SIZE) << "\n";
+	out << "    \"height\": " << (mapDims.mapy * SQUARE_SIZE) << ",\n";
+	out << "    \"file\": \"map.bin\",\n";
+	out << "    \"height_width\": " << mapDims.mapx << ",\n";
+	out << "    \"height_height\": " << mapDims.mapy << ",\n";
+	out << "    \"metal_width\": " << metalMap.GetSizeX() << ",\n";
+	out << "    \"metal_height\": " << metalMap.GetSizeZ() << "\n";
 	out << "  },\n";
 	out << "  \"winning_ally_teams\": [";
 
@@ -279,6 +365,13 @@ void CAIDataset::WriteMetaJson(
 
 	const auto& unitDefs = unitDefHandler->GetUnitDefsVec();
 	bool firstDef = true;
+	auto isCommanderDef = [](const UnitDef& ud) {
+		const auto it = ud.customParams.find("iscommander");
+		if (it == ud.customParams.end())
+			return false;
+		const std::string value = it->second;
+		return !(value == "0" || value == "false" || value == "False" || value == "FALSE");
+	};
 
 	for (size_t i = 1; i < unitDefs.size(); ++i) {
 		const UnitDef& ud = unitDefs[i];
@@ -304,6 +397,13 @@ void CAIDataset::WriteMetaJson(
 		    << ", \"attack_power\": " << UnitWeaponDamage(&ud)
 		    << ", \"xsize\": " << ud.xsize
 		    << ", \"zsize\": " << ud.zsize
+		    << ", \"can_move\": " << (ud.canmove ? "true" : "false")
+		    << ", \"can_fly\": " << (ud.canfly ? "true" : "false")
+		    << ", \"float_on_water\": " << (ud.floatOnWater ? "true" : "false")
+		    << ", \"can_submerge\": " << (ud.canSubmerge ? "true" : "false")
+		    << ", \"is_factory\": " << (ud.isFactory ? "true" : "false")
+		    << ", \"is_commander\": " << (isCommanderDef(ud) ? "true" : "false")
+		    << ", \"speed\": " << ud.speed
 		    << "}";
 	}
 
@@ -413,6 +513,7 @@ void CAIDataset::OnGameStart(const std::string& replayPath, CGameServer* server)
 		return;
 	}
 
+	WriteMapFile(gameDir + "/map.bin");
 	WriteMetaJson(gameDir + "/meta.json", replayFile, gameId, sampleStride, winningAllyTeams, writers);
 
 	gameActive = true;
@@ -525,6 +626,38 @@ bool CAIDataset::CapturePlayer(PlayerWriter& writer, PendingSample& pending, int
 		rec.attackPower = UnitWeaponDamage(unit->unitDef);
 		rec.buildPower = unit->unitDef->IsBuilderUnit() ? unit->unitDef->buildSpeed : 0.0f;
 
+		// Only capture our own command queue; enemy/allied queues must not leak
+		// into the input state.
+		if (own && unit->commandAI != nullptr) {
+			const CCommandQueue& queue = unit->commandAI->commandQue;
+			const size_t queueSize = queue.size();
+			rec.orderQueueCount = (uint8_t)std::min<size_t>(queueSize, 255);
+			for (int slot = 0; slot < UNIT_ORDER_SLOTS && (size_t)slot < queueSize; ++slot) {
+				const int cmdId = queue[slot].GetID();
+				rec.orderCmdIds[slot] = cmdId;
+				if (CommandDescriptionIsMorph(unit->commandAI, cmdId))
+					rec.orderSlotFlags[slot] |= 1;
+			}
+
+			if (!queue.empty()) {
+				const Command& c = queue.front();
+				int cpos = -1;
+				if (c.IsObjectCommand(cpos) && cpos >= 0 && (unsigned int)cpos < c.GetNumParams()) {
+					rec.orderTargetKind = 2;
+					rec.orderTargetUnitId = (int32_t)c.GetParam(cpos);
+					if (const CUnit* target = unitHandler.GetUnit(rec.orderTargetUnitId)) {
+						rec.orderTargetPos[0] = target->midPos.x;
+						rec.orderTargetPos[1] = target->midPos.z;
+					}
+				} else if (c.GetNumParams() >= 3) {
+					const float3 pos = c.GetPos(0);
+					rec.orderTargetKind = 1;
+					rec.orderTargetPos[0] = pos.x;
+					rec.orderTargetPos[1] = pos.z;
+				}
+			}
+		}
+
 		sample.units.push_back(rec);
 	}
 
@@ -597,6 +730,9 @@ void CAIDataset::OnCommand(int playerNum, const Command& command)
 	rec.cmdId = command.GetID();
 	rec.options = command.GetOpts();
 	rec.numParams = (uint8_t)std::min<unsigned int>(command.GetNumParams(), MAX_COMMAND_PARAMS);
+	if (CommandIsMorphForUnits(selected, rec.cmdId)) {
+		rec.flags |= 1;
+	}
 
 	for (unsigned int i = 0; i < rec.numParams; ++i)
 		rec.params[i] = command.GetParam(i);

@@ -131,9 +131,16 @@ bool CNeuralAI::LoadMeta(const std::string& text)
 {
 	unitVocab.clear();
 	commandVocab.clear();
+	commandTokenToIndex.clear();
 	tokenToUnitId.clear();
 	unitDictionary.clear();
 	unitStatic.clear();
+	unitBuildFeatures.clear();
+	unitCommander.clear();
+	unitOrderSlots = 0;
+	mapGridSize = 0;
+	mapFeatureDim = 0;
+	buildFeatureDim = 0;
 
 	std::istringstream stream(text);
 	std::string line;
@@ -160,6 +167,14 @@ bool CNeuralAI::LoadMeta(const std::string& text)
 			ls >> historySteps;
 		} else if (tag == "UNKNOWN_UNIT_INDEX") {
 			ls >> unknownUnitIndex;
+		} else if (tag == "UNIT_ORDER_SLOTS") {
+			ls >> unitOrderSlots;
+		} else if (tag == "MAP_GRID_SIZE") {
+			ls >> mapGridSize;
+		} else if (tag == "MAP_FEATURE_DIM") {
+			ls >> mapFeatureDim;
+		} else if (tag == "BUILD_FEATURE_DIM") {
+			ls >> buildFeatureDim;
 		} else if (tag == "UNIT_VOCAB") {
 			int idx = 0;
 			std::string name;
@@ -174,6 +189,7 @@ bool CNeuralAI::LoadMeta(const std::string& text)
 				if (static_cast<size_t>(idx) >= commandVocab.size())
 					commandVocab.resize(idx + 1);
 				commandVocab[idx] = token;
+				commandTokenToIndex[token] = idx;
 			}
 		} else if (tag == "UNIT_TOKEN_ID") {
 			int idx = 0, unitId = -1;
@@ -191,6 +207,21 @@ bool CNeuralAI::LoadMeta(const std::string& text)
 				ls >> vals[i];
 			if (!name.empty())
 				unitStatic[name] = vals;
+		} else if (tag == "UNIT_BUILD_FEATURE") {
+			std::string name;
+			ls >> name;
+			std::vector<float> vals;
+			float value = 0.0f;
+			while (ls >> value)
+				vals.push_back(value);
+			if (!name.empty() && !vals.empty())
+				unitBuildFeatures[name] = std::move(vals);
+		} else if (tag == "UNIT_COMMANDER") {
+			std::string name;
+			int flag = 0;
+			ls >> name >> flag;
+			if (!name.empty())
+				unitCommander[name] = (flag != 0);
 		}
 	}
 
@@ -328,6 +359,38 @@ bool CNeuralAI::Init()
 			energyId = i;
 	}
 
+	metalMap.clear();
+	metalMapWidth = 0;
+	metalMapHeight = 0;
+	if (!heightMap.empty()) {
+		const auto minmax = std::minmax_element(heightMap.begin(), heightMap.end());
+		mapMinHeight = *minmax.first;
+		mapMaxHeight = *minmax.second;
+	}
+	if (mapGridSize > 0 && mapFeatureDim > 0 && cb->Map_getResourceMapRaw != nullptr) {
+		const int metalCount = cb->Map_getResourceMapRaw(aiId, metalId, nullptr, -1);
+		if (metalCount > 0) {
+			std::vector<short> raw(static_cast<size_t>(metalCount));
+			const int got = cb->Map_getResourceMapRaw(aiId, metalId, raw.data(), metalCount);
+			if (got > 0) {
+				raw.resize(static_cast<size_t>(got));
+				metalMap.resize(raw.size());
+				for (size_t i = 0; i < raw.size(); ++i)
+					metalMap[i] = static_cast<uint8_t>(std::clamp<int>(raw[i], 0, 255));
+				metalMapWidth = std::max(1, mapSqWidth / 2);
+				metalMapHeight = std::max(1, mapSqHeight / 2);
+				if (metalMapWidth * metalMapHeight != static_cast<int>(metalMap.size())) {
+					metalMapWidth = std::max(1, mapSqWidth / 2);
+					metalMapHeight = std::max(1, static_cast<int>(metalMap.size()) / metalMapWidth);
+				}
+			}
+		}
+	}
+	mapFeaturesValid = false;
+	mapFeatures.clear();
+	if (mapGridSize > 0 && mapFeatureDim > 0)
+		BuildMapFeatures();
+
 	ready = true;
 	Log("[RecoilNeuralAI] loaded model and metadata (" + modelSource + "): " + modelPath + " + " + metaPath);
 	if (debug) {
@@ -370,9 +433,198 @@ float CNeuralAI::GroundHeight(float x, float z) const
 	return heightMap[static_cast<size_t>(sz) * mapSqWidth + sx];
 }
 
+int CNeuralAI::CommandObjectParamIndex(int cmdId, int numParams)
+{
+	switch (cmdId) {
+		case 20: // CMD_ATTACK
+		case 16: // CMD_FIGHT
+		case 105: // CMD_MANUALFIRE
+			return (numParams >= 1 && numParams < 3) ? 0 : -1;
+		case 25: // CMD_GUARD
+		case 76: // CMD_LOAD_ONTO
+			return (numParams >= 1) ? 0 : -1;
+		case 130: // CMD_CAPTURE
+		case 75: // CMD_LOAD_UNITS
+		case 90: // CMD_RECLAIM
+		case 40: // CMD_REPAIR
+		case 125: // CMD_RESURRECT
+			return (numParams >= 1 && numParams < 4) ? 0 : -1;
+		case 81: // CMD_UNLOAD_UNIT
+			return (numParams >= 4) ? 3 : -1;
+		default:
+			return -1;
+	}
+}
+
+void CNeuralAI::BuildMapFeatures()
+{
+	const int cells = mapGridSize * mapGridSize;
+	mapFeatures.assign(static_cast<size_t>(cells) * mapFeatureDim, 0.0f);
+	mapFeaturesValid = false;
+	if (mapGridSize <= 0 || mapFeatureDim <= 0 || heightMap.empty())
+		return;
+
+	const int hw = mapSqWidth;
+	const int hh = mapSqHeight;
+	const float hRange = std::max(1e-6f, mapMaxHeight - mapMinHeight);
+	const int mw = metalMapWidth;
+	const int mh = metalMapHeight;
+	const bool haveMetal = !metalMap.empty() && mw > 0 && mh > 0;
+	int maxMetal = 0;
+	if (haveMetal) {
+		for (uint8_t v: metalMap)
+			maxMetal = std::max(maxMetal, static_cast<int>(v));
+	}
+	const int richThreshold = maxMetal > 0 ? std::max(1, static_cast<int>(std::ceil(0.25f * maxMetal))) : 1;
+
+	auto cellRange = [](int cell, int grid, int extent, int& start, int& end) {
+		start = std::min(extent - 1, std::max(0, static_cast<int>(std::floor(cell * static_cast<double>(extent) / grid))));
+		end = std::min(extent, std::max(start + 1, static_cast<int>(std::ceil((cell + 1) * static_cast<double>(extent) / grid))));
+	};
+
+	int idx = 0;
+	for (int gz = 0; gz < mapGridSize; ++gz) {
+		int hz0 = 0, hz1 = 0, mz0 = 0, mz1 = 0;
+		cellRange(gz, mapGridSize, hh, hz0, hz1);
+		if (haveMetal)
+			cellRange(gz, mapGridSize, mh, mz0, mz1);
+		for (int gx = 0; gx < mapGridSize; ++gx) {
+			int hx0 = 0, hx1 = 0, mx0 = 0, mx1 = 0;
+			cellRange(gx, mapGridSize, hw, hx0, hx1);
+			if (haveMetal)
+				cellRange(gx, mapGridSize, mw, mx0, mx1);
+
+			double hsum = 0.0;
+			float hminCell = 0.0f, hmaxCell = 0.0f;
+			bool firstH = true;
+			for (int z = hz0; z < hz1; ++z) {
+				for (int x = hx0; x < hx1; ++x) {
+					const float v = heightMap[static_cast<size_t>(z) * hw + x];
+					hsum += v;
+					if (firstH) { hminCell = hmaxCell = v; firstH = false; }
+					else { hminCell = std::min(hminCell, v); hmaxCell = std::max(hmaxCell, v); }
+				}
+			}
+			const int hCount = std::max(1, (hz1 - hz0) * (hx1 - hx0));
+			const float hmean = std::clamp((static_cast<float>(hsum / hCount) - mapMinHeight) / hRange, 0.0f, 1.0f);
+			const float hrange = std::clamp((hmaxCell - hminCell) / hRange, 0.0f, 1.0f);
+
+			float metalMean = 0.0f, metalMax = 0.0f, metalNonzero = 0.0f, metalRich = 0.0f;
+			if (haveMetal) {
+				double msum = 0.0;
+				int mmax = 0, nonzero = 0, rich = 0, mcount = 0;
+				for (int z = mz0; z < mz1; ++z) {
+					for (int x = mx0; x < mx1; ++x) {
+						const int v = metalMap[static_cast<size_t>(z) * mw + x];
+						msum += v;
+						mmax = std::max(mmax, v);
+						if (v > 0) ++nonzero;
+						if (v >= richThreshold) ++rich;
+						++mcount;
+					}
+				}
+				if (mcount > 0) {
+					metalMean = static_cast<float>(msum / mcount) / 255.0f;
+					metalMax = static_cast<float>(mmax) / 255.0f;
+					metalNonzero = static_cast<float>(nonzero) / mcount;
+					metalRich = static_cast<float>(rich) / mcount;
+				}
+			}
+			const size_t base = static_cast<size_t>(idx) * mapFeatureDim;
+			if (mapFeatureDim > 0) mapFeatures[base + 0] = (gx + 0.5f) / mapGridSize;
+			if (mapFeatureDim > 1) mapFeatures[base + 1] = (gz + 0.5f) / mapGridSize;
+			if (mapFeatureDim > 2) mapFeatures[base + 2] = hmean;
+			if (mapFeatureDim > 3) mapFeatures[base + 3] = hrange;
+			if (mapFeatureDim > 4) mapFeatures[base + 4] = metalMean;
+			if (mapFeatureDim > 5) mapFeatures[base + 5] = metalMax;
+			if (mapFeatureDim > 6) mapFeatures[base + 6] = metalNonzero;
+			if (mapFeatureDim > 7) mapFeatures[base + 7] = metalRich;
+			++idx;
+		}
+	}
+	mapFeaturesValid = true;
+}
+
+void CNeuralAI::SampleTerrain(float x, float z, float out[4]) const
+{
+	out[0] = out[1] = out[2] = out[3] = 0.0f;
+	if (heightMap.empty())
+		return;
+	const int hw = mapSqWidth;
+	const int hh = mapSqHeight;
+	const float mapWorldW = std::max(1.0f, mapSqWidth * static_cast<float>(SQUARE_SIZE));
+	const float mapWorldH = std::max(1.0f, mapSqHeight * static_cast<float>(SQUARE_SIZE));
+	const int ix = std::clamp(static_cast<int>(std::floor(x * hw / mapWorldW)), 0, hw - 1);
+	const int iz = std::clamp(static_cast<int>(std::floor(z * hh / mapWorldH)), 0, hh - 1);
+	const float hRange = std::max(1e-6f, mapMaxHeight - mapMinHeight);
+	out[0] = std::clamp((heightMap[static_cast<size_t>(iz) * hw + ix] - mapMinHeight) / hRange, 0.0f, 1.0f);
+	const int ixm = std::clamp(ix - 1, 0, hw - 1);
+	const int ixp = std::clamp(ix + 1, 0, hw - 1);
+	const int izm = std::clamp(iz - 1, 0, hh - 1);
+	const int izp = std::clamp(iz + 1, 0, hh - 1);
+	const float gx = (heightMap[static_cast<size_t>(iz) * hw + ixp] - heightMap[static_cast<size_t>(iz) * hw + ixm]) / (2.0f * SQUARE_SIZE);
+	const float gz = (heightMap[static_cast<size_t>(izp) * hw + ix] - heightMap[static_cast<size_t>(izm) * hw + ix]) / (2.0f * SQUARE_SIZE);
+	out[1] = std::tanh(std::sqrt(gx * gx + gz * gz));
+
+	if (!metalMap.empty() && metalMapWidth > 0 && metalMapHeight > 0) {
+		const int mw = metalMapWidth;
+		const int mh = metalMapHeight;
+		const int mx = std::clamp(static_cast<int>(std::floor(x * mw / mapWorldW)), 0, mw - 1);
+		const int mz = std::clamp(static_cast<int>(std::floor(z * mh / mapWorldH)), 0, mh - 1);
+		out[2] = metalMap[static_cast<size_t>(mz) * mw + mx] / 255.0f;
+		float sum = 0.0f;
+		for (int dz = -1; dz <= 1; ++dz) {
+			const int sz = std::clamp(mz + dz, 0, mh - 1);
+			for (int dx = -1; dx <= 1; ++dx) {
+				const int sx = std::clamp(mx + dx, 0, mw - 1);
+				sum += metalMap[static_cast<size_t>(sz) * mw + sx];
+			}
+		}
+		out[3] = sum / (9.0f * 255.0f);
+	}
+}
+
+bool CNeuralAI::IsCommanderDef(int defId) const
+{
+	if (cb == nullptr || cb->UnitDef_getName == nullptr)
+		return false;
+	const char* name = cb->UnitDef_getName(aiId, defId);
+	if (name == nullptr)
+		return false;
+	const auto it = unitCommander.find(name);
+	return it != unitCommander.end() && it->second;
+}
+
+int CNeuralAI::OrderTokenIndex(int cmdId, int unitId) const
+{
+	if (cmdId < 0) {
+		const auto it = commandTokenToIndex.find("build");
+		return it != commandTokenToIndex.end() ? it->second : 0;
+	}
+	const std::string token = "cmd:" + std::to_string(cmdId);
+	const auto it = commandTokenToIndex.find(token);
+	if (it != commandTokenToIndex.end())
+		return it->second;
+	if (unitId >= 0 && cb != nullptr && cb->Unit_getSupportedCommands != nullptr) {
+		const int supported = cb->Unit_getSupportedCommands(aiId, unitId);
+		for (int i = 0; i < supported; ++i) {
+			if (cb->Unit_SupportedCommand_getId(aiId, unitId, i) != cmdId)
+				continue;
+			const char* tip = cb->Unit_SupportedCommand_getToolTip(aiId, unitId, i);
+			if (tip != nullptr && std::strstr(tip, "UnitDefID ") != nullptr) {
+				const auto mit = commandTokenToIndex.find("morph");
+				return mit != commandTokenToIndex.end() ? mit->second : 0;
+			}
+			break;
+		}
+	}
+	return 0;
+}
+
 void CNeuralAI::PushHistory(
 	std::vector<int64_t>&& unitDefIds,
 	std::vector<float>&& unitFeatures,
+	std::vector<int64_t>&& unitOrderIds,
 	std::vector<uint8_t>&& unitMask,
 	std::vector<float>&& globalFeatures,
 	int actionClass,
@@ -385,6 +637,7 @@ void CNeuralAI::PushHistory(
 	HistoryFrame frame;
 	frame.unitDefIds = std::move(unitDefIds);
 	frame.unitFeatures = std::move(unitFeatures);
+	frame.unitOrderIds = std::move(unitOrderIds);
 	frame.unitMask = std::move(unitMask);
 	frame.globalFeatures = std::move(globalFeatures);
 	frame.actionClass = actionClass;
@@ -393,6 +646,129 @@ void CNeuralAI::PushHistory(
 	historyFrames.push_back(std::move(frame));
 	while (static_cast<int>(historyFrames.size()) > historySteps)
 		historyFrames.pop_front();
+}
+
+std::vector<float> CNeuralAI::BuildFeaturesForDef(int defId) const
+{
+	const int dim = std::max(0, buildFeatureDim);
+	std::vector<float> result(dim, 0.0f);
+	if (cb == nullptr || dim <= 0)
+		return result;
+	const char* namePtr = cb->UnitDef_getName(aiId, defId);
+	const std::string name = namePtr != nullptr ? namePtr : std::string();
+	const auto it = unitBuildFeatures.find(name);
+	if (it != unitBuildFeatures.end()) {
+		result = it->second;
+		result.resize(static_cast<size_t>(dim), 0.0f);
+		return result;
+	}
+
+	auto logNorm = [](float value, float scale) {
+		return std::clamp(std::log1p(std::max(0.0f, value)) / std::log1p(scale), 0.0f, 1.0f);
+	};
+	const bool canMove = cb->UnitDef_isAbleToMove != nullptr && cb->UnitDef_isAbleToMove(aiId, defId);
+	const bool canFly = cb->UnitDef_isAbleToFly != nullptr && cb->UnitDef_isAbleToFly(aiId, defId);
+	const bool floatOnWater = cb->UnitDef_isFloater != nullptr && cb->UnitDef_isFloater(aiId, defId);
+	const bool canSubmerge = cb->UnitDef_isAbleToSubmerge != nullptr && cb->UnitDef_isAbleToSubmerge(aiId, defId);
+	const bool isMobile = canMove || canFly;
+	const bool isAir = canFly;
+	const bool isWater = floatOnWater || canSubmerge;
+	const bool isLand = isMobile && !isAir && !isWater;
+	const bool isBuilder = cb->UnitDef_isBuilder != nullptr && cb->UnitDef_isBuilder(aiId, defId);
+	const bool canAttack = cb->UnitDef_isAbleToAttack != nullptr && cb->UnitDef_isAbleToAttack(aiId, defId);
+	const float attackRange = cb->UnitDef_getMaxWeaponRange != nullptr ? cb->UnitDef_getMaxWeaponRange(aiId, defId) : 0.0f;
+	float attackPower = 0.0f;
+	const auto sit = unitStatic.find(name);
+	if (sit != unitStatic.end() && sit->second.size() >= 5)
+		attackPower = std::expm1(sit->second[4] * 10.0f);
+	const float health = cb->UnitDef_getHealth != nullptr ? cb->UnitDef_getHealth(aiId, defId) : 0.0f;
+	const float metalCost = cb->UnitDef_getCost != nullptr ? cb->UnitDef_getCost(aiId, defId, metalId) : 0.0f;
+	const float energyCost = cb->UnitDef_getCost != nullptr ? cb->UnitDef_getCost(aiId, defId, energyId) : 0.0f;
+	const float speed = cb->UnitDef_getSpeed != nullptr ? cb->UnitDef_getSpeed(aiId, defId) : 0.0f;
+	const float buildPower = isBuilder && cb->UnitDef_getBuildSpeed != nullptr ? cb->UnitDef_getBuildSpeed(aiId, defId) : 0.0f;
+	const float vals[14] = {
+		isMobile ? 1.0f : 0.0f,
+		isLand ? 1.0f : 0.0f,
+		isAir ? 1.0f : 0.0f,
+		isWater ? 1.0f : 0.0f,
+		0.0f, // factory not exposed by callback; metadata path is normally used
+		isBuilder ? 1.0f : 0.0f,
+		canAttack ? 1.0f : 0.0f,
+		logNorm(attackRange, 3000.0f),
+		logNorm(attackPower, 2000.0f),
+		logNorm(health, 50000.0f),
+		logNorm(metalCost, 50000.0f),
+		logNorm(energyCost, 200000.0f),
+		logNorm(speed, 1000.0f),
+		logNorm(buildPower, 100.0f)
+	};
+	for (int i = 0; i < dim && i < 14; ++i)
+		result[i] = vals[i];
+	return result;
+}
+
+int CNeuralAI::SelectBuildTarget(int builderUnitId, const float* buildFeatures) const
+{
+	if (cb == nullptr || cb->UnitDef_getBuildOptions == nullptr)
+		return -1;
+	const int builderDefId = cb->Unit_getDef(aiId, builderUnitId);
+	const int count = cb->UnitDef_getBuildOptions(aiId, builderDefId, nullptr, -1);
+	if (count <= 0)
+		return -1;
+	std::vector<int> options(static_cast<size_t>(count));
+	const int filled = cb->UnitDef_getBuildOptions(aiId, builderDefId, options.data(), count);
+	options.resize(static_cast<size_t>(std::max(0, filled)));
+	if (options.empty())
+		return -1;
+	if (buildFeatures == nullptr || buildFeatureDim <= 0)
+		return options.front();
+
+	int bestDef = -1;
+	float bestScore = std::numeric_limits<float>::infinity();
+	for (const int defId: options) {
+		const std::vector<float> candidate = BuildFeaturesForDef(defId);
+		if (static_cast<int>(candidate.size()) < buildFeatureDim)
+			continue;
+		float score = 0.0f;
+		for (int i = 0; i < buildFeatureDim; ++i) {
+			const float diff = std::clamp(buildFeatures[i], 0.0f, 1.0f) - candidate[i];
+			score += diff * diff;
+		}
+		if (score < bestScore) {
+			bestScore = score;
+			bestDef = defId;
+		}
+	}
+	return bestDef >= 0 ? bestDef : options.front();
+}
+
+int CNeuralAI::FindMorphCommand(int unitId) const
+{
+	if (cb == nullptr || cb->Unit_getSupportedCommands == nullptr)
+		return -1;
+	const int count = cb->Unit_getSupportedCommands(aiId, unitId);
+	int fallback = -1;
+	for (int i = 0; i < count; ++i) {
+		const int cmdId = cb->Unit_SupportedCommand_getId(aiId, unitId, i);
+		const char* tip = cb->Unit_SupportedCommand_getToolTip != nullptr
+			? cb->Unit_SupportedCommand_getToolTip(aiId, unitId, i)
+			: nullptr;
+		const char* name = cb->Unit_SupportedCommand_getName != nullptr
+			? cb->Unit_SupportedCommand_getName(aiId, unitId, i)
+			: nullptr;
+		const bool looksMorph =
+			(tip != nullptr && (std::strstr(tip, "UnitDefID ") != nullptr || std::strstr(tip, "Morph") != nullptr)) ||
+			(name != nullptr && std::strstr(name, "Morph") != nullptr);
+		if (!looksMorph)
+			continue;
+		if (cb->Unit_SupportedCommand_isDisabled != nullptr && cb->Unit_SupportedCommand_isDisabled(aiId, unitId, i)) {
+			if (fallback < 0)
+				fallback = cmdId;
+			continue;
+		}
+		return cmdId;
+	}
+	return fallback;
 }
 
 bool CNeuralAI::IsTokenBuild(const std::string& token, std::string& name)
@@ -431,6 +807,7 @@ void CNeuralAI::OnUpdate(int frame)
 		int id;
 		int relation;
 		bool selected;
+		bool commander;
 	};
 	std::vector<EncodedUnit> allUnits;
 	std::unordered_set<int> seenSet;
@@ -439,7 +816,8 @@ void CNeuralAI::OnUpdate(int frame)
 		if (id < 0 || seenSet.count(id) != 0)
 			return;
 		seenSet.insert(id);
-		allUnits.push_back({id, relation, selected});
+		const bool commander = IsCommanderDef(cb->Unit_getDef(aiId, id));
+		allUnits.push_back({id, relation, selected, commander});
 	};
 
 	for (int id: ownUnits)
@@ -457,6 +835,10 @@ void CNeuralAI::OnUpdate(int frame)
 		addUnit(id, 3, false);
 	}
 
+	// Commanders must always survive truncation and be clearly distinguishable.
+	std::stable_sort(allUnits.begin(), allUnits.end(), [](const EncodedUnit& a, const EncodedUnit& b) {
+		return a.commander && !b.commander;
+	});
 	if (static_cast<int>(allUnits.size()) > maxUnits)
 		allUnits.resize(maxUnits);
 
@@ -471,6 +853,7 @@ void CNeuralAI::OnUpdate(int frame)
 
 	std::vector<int64_t> unitDefIds(static_cast<size_t>(n), unknownUnitIndex);
 	std::vector<float> unitFeatures(static_cast<size_t>(n) * unitFeatureDim, 0.0f);
+	std::vector<int64_t> unitOrderIds(static_cast<size_t>(n) * std::max(0, unitOrderSlots), 0);
 	std::vector<uint8_t> unitMask(static_cast<size_t>(n), 1);
 	std::vector<float> globalFeatures(static_cast<size_t>(globalFeatureDim), 0.0f);
 
@@ -544,6 +927,74 @@ void CNeuralAI::OnUpdate(int frame)
 		f[col++] = isBuilder ? 1.0f : 0.0f;
 		for (int s = 0; s < 8; ++s)
 			f[col++] = staticVals[s];
+
+		// Terrain at unit position: height, slope, metal, local metal.
+		if (col + 4 <= unitFeatureDim) {
+			float terrain[4] = {};
+			SampleTerrain(pos[0], pos[2], terrain);
+			f[col++] = terrain[0];
+			f[col++] = terrain[1];
+			f[col++] = terrain[2];
+			f[col++] = terrain[3];
+		}
+
+		// Active/queued command state: queue size + active order target.
+		if (col + 7 <= unitFeatureDim) {
+			float queueNorm = 0.0f;
+			float targetValid = 0.0f;
+			float targetIsUnit = 0.0f;
+			float txNorm = 0.0f, tzNorm = 0.0f, dxNorm = 0.0f, dzNorm = 0.0f;
+			if (relation == 0 && unitOrderSlots > 0 && cb->Unit_getCurrentCommands != nullptr) {
+				const int queueCount = std::clamp(cb->Unit_getCurrentCommands(aiId, uid), 0, 255);
+				queueNorm = std::min(queueCount, 8) / 8.0f;
+				for (int slot = 0; slot < unitOrderSlots && slot < queueCount; ++slot) {
+					if (cb->Unit_CurrentCommand_getId == nullptr)
+						break;
+					const int cmdId = cb->Unit_CurrentCommand_getId(aiId, uid, slot);
+					unitOrderIds[static_cast<size_t>(i) * unitOrderSlots + slot] = OrderTokenIndex(cmdId, uid);
+				}
+				if (queueCount > 0 && cb->Unit_CurrentCommand_getId != nullptr && cb->Unit_CurrentCommand_getParams != nullptr) {
+					const int cmdId = cb->Unit_CurrentCommand_getId(aiId, uid, 0);
+					float params[8] = {};
+					const int nparams = std::min(cb->Unit_CurrentCommand_getParams(aiId, uid, 0, params, 8), 8);
+					int targetKind = 0;
+					float tx = 0.0f, tz = 0.0f;
+					const int cpos = CommandObjectParamIndex(cmdId, nparams);
+					if (cpos >= 0 && cpos < nparams) {
+						targetKind = 2;
+						const int targetUnitId = static_cast<int>(params[cpos]);
+						if (targetUnitId >= 0 && cb->Unit_getPos != nullptr) {
+							float tpos[3] = {};
+							cb->Unit_getPos(aiId, targetUnitId, tpos);
+							tx = tpos[0];
+							tz = tpos[2];
+						}
+					} else if (nparams >= 3) {
+						targetKind = 1;
+						tx = params[0];
+						tz = params[2];
+					}
+					if (targetKind != 0) {
+						targetValid = 1.0f;
+						targetIsUnit = (targetKind == 2) ? 1.0f : 0.0f;
+						txNorm = std::clamp(tx / std::max(1.0f, mapWidthElmos), 0.0f, 1.0f);
+						tzNorm = std::clamp(tz / std::max(1.0f, mapHeightElmos), 0.0f, 1.0f);
+						dxNorm = std::clamp((tx - pos[0]) / std::max(1.0f, mapWidthElmos), -2.0f, 2.0f);
+						dzNorm = std::clamp((tz - pos[2]) / std::max(1.0f, mapHeightElmos), -2.0f, 2.0f);
+					}
+				}
+			}
+			f[col++] = queueNorm;
+			f[col++] = targetValid;
+			f[col++] = targetIsUnit;
+			f[col++] = txNorm;
+			f[col++] = tzNorm;
+			f[col++] = dxNorm;
+			f[col++] = dzNorm;
+		}
+
+		if (col < unitFeatureDim)
+			f[col++] = allUnits[i].commander ? 1.0f : 0.0f;
 	}
 
 	for (int i = 0; i < std::min(8, globalFeatureDim); ++i) {
@@ -568,8 +1019,13 @@ void CNeuralAI::OnUpdate(int frame)
 	const int64_t globalShape[2] = {1, globalFeatureDim};
 
 	const int H = std::max(0, historySteps);
-	std::vector<OrtValue*> inputValues(4 + (H > 0 ? 7 : 0), nullptr);
-	OrtValue* outputValues[3] = {nullptr, nullptr, nullptr};
+	const bool hasOrderInput = unitOrderSlots > 0;
+	const bool hasMapInput = mapFeatureDim > 0 && mapGridSize > 0;
+	const int mapCells = mapGridSize * mapGridSize;
+	const int baseInputCount = 4 + (hasOrderInput ? 1 : 0) + (hasMapInput ? 2 : 0);
+	const int histInputCount = H > 0 ? (7 + (hasOrderInput ? 1 : 0)) : 0;
+	std::vector<OrtValue*> inputValues(static_cast<size_t>(baseInputCount + histInputCount), nullptr);
+	OrtValue* outputValues[4] = {nullptr, nullptr, nullptr, nullptr};
 
 	auto releaseInputs = [this, &inputValues]() {
 		for (auto*& value: inputValues) {
@@ -595,6 +1051,7 @@ void CNeuralAI::OnUpdate(int frame)
 	// with history context.
 	std::vector<int64_t> histIds;
 	std::vector<float> histFeats;
+	std::vector<int64_t> histOrderIds;
 	std::vector<uint8_t> histMask;
 	std::vector<float> histGlobals;
 	std::vector<int64_t> histActions;
@@ -608,6 +1065,7 @@ void CNeuralAI::OnUpdate(int frame)
 
 		histIds.assign(static_cast<size_t>(H) * histN, 0);
 		histFeats.assign(static_cast<size_t>(H) * histN * unitFeatureDim, 0.0f);
+		histOrderIds.assign(static_cast<size_t>(H) * histN * std::max(0, unitOrderSlots), 0);
 		histMask.assign(static_cast<size_t>(H) * histN, 0);
 		histGlobals.assign(static_cast<size_t>(H) * globalFeatureDim, 0.0f);
 		histActions.assign(static_cast<size_t>(H), 0);
@@ -625,6 +1083,11 @@ void CNeuralAI::OnUpdate(int frame)
 			if (count > 0) {
 				std::copy_n(frame.unitFeatures.begin(), static_cast<size_t>(count) * unitFeatureDim,
 					histFeats.begin() + base * unitFeatureDim);
+				if (unitOrderSlots > 0 && !frame.unitOrderIds.empty()) {
+					std::copy_n(frame.unitOrderIds.begin(),
+						static_cast<size_t>(count) * unitOrderSlots,
+						histOrderIds.begin() + base * unitOrderSlots);
+				}
 				std::copy_n(frame.unitMask.begin(), count, histMask.begin() + base);
 			}
 			for (int g = 0; g < std::min(globalFeatureDim, static_cast<int>(frame.globalFeatures.size())); ++g)
@@ -640,15 +1103,43 @@ void CNeuralAI::OnUpdate(int frame)
 		return checkStatus(ort->CreateTensorWithDataAsOrtValue(ortMemoryInfo, data, bytes, shape, len, type, out), what);
 	};
 
+	int inputIndex = 0;
 	bool created =
-		createTensor(unitDefIds.data(), unitDefIds.size() * sizeof(int64_t), idsShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inputValues[0], "input ids") &&
-		createTensor(unitFeatures.data(), unitFeatures.size() * sizeof(float), featShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[1], "input features") &&
-		createTensor(unitMask.data(), unitMask.size() * sizeof(uint8_t), maskShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &inputValues[2], "input mask") &&
-		createTensor(globalFeatures.data(), globalFeatures.size() * sizeof(float), globalShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[3], "input global");
+		createTensor(unitDefIds.data(), unitDefIds.size() * sizeof(int64_t), idsShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inputValues[inputIndex++], "input ids") &&
+		createTensor(unitFeatures.data(), unitFeatures.size() * sizeof(float), featShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[inputIndex++], "input features") &&
+		createTensor(unitMask.data(), unitMask.size() * sizeof(uint8_t), maskShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &inputValues[inputIndex++], "input mask") &&
+		createTensor(globalFeatures.data(), globalFeatures.size() * sizeof(float), globalShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[inputIndex++], "input global");
 
 	std::vector<const char*> inputNames = {
 		"unit_def_ids", "unit_features", "unit_mask", "global_features"
 	};
+
+	if (created && hasOrderInput) {
+		const int64_t orderShape[3] = {1, n, unitOrderSlots};
+		created = createTensor(unitOrderIds.data(), unitOrderIds.size() * sizeof(int64_t),
+			orderShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+			&inputValues[inputIndex++], "input unit orders");
+		inputNames.push_back("unit_order_ids");
+	}
+
+	if (created && hasMapInput) {
+		std::vector<uint8_t> mapMask(static_cast<size_t>(mapCells), mapFeaturesValid ? 1 : 0);
+		if (mapFeatures.size() != static_cast<size_t>(mapCells) * mapFeatureDim) {
+			mapFeatures.assign(static_cast<size_t>(mapCells) * mapFeatureDim, 0.0f);
+			std::fill(mapMask.begin(), mapMask.end(), 0);
+		}
+		const int64_t mapFeatureShape[3] = {1, mapCells, mapFeatureDim};
+		const int64_t mapMaskShape[2] = {1, mapCells};
+		created =
+			createTensor(mapFeatures.data(), mapFeatures.size() * sizeof(float),
+				mapFeatureShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+				&inputValues[inputIndex++], "input map features") &&
+			createTensor(mapMask.data(), mapMask.size() * sizeof(uint8_t),
+				mapMaskShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+				&inputValues[inputIndex++], "input map mask");
+		inputNames.push_back("map_features");
+		inputNames.push_back("map_mask");
+	}
 
 	if (created && H > 0) {
 		int histN = 1;
@@ -664,13 +1155,13 @@ void CNeuralAI::OnUpdate(int frame)
 		const int64_t histValidShape[2] = {1, H};
 
 		created =
-			createTensor(histIds.data(), histIds.size() * sizeof(int64_t), histIdsShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inputValues[4], "input history ids") &&
-			createTensor(histFeats.data(), histFeats.size() * sizeof(float), histFeatShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[5], "input history features") &&
-			createTensor(histMask.data(), histMask.size() * sizeof(uint8_t), histMaskShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &inputValues[6], "input history mask") &&
-			createTensor(histGlobals.data(), histGlobals.size() * sizeof(float), histGlobalShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[7], "input history global") &&
-			createTensor(histActions.data(), histActions.size() * sizeof(int64_t), histActionShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inputValues[8], "input history actions") &&
-			createTensor(histXY.data(), histXY.size() * sizeof(float), histXYShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[9], "input history xy") &&
-			createTensor(histValid.data(), histValid.size() * sizeof(uint8_t), histValidShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &inputValues[10], "input history valid");
+			createTensor(histIds.data(), histIds.size() * sizeof(int64_t), histIdsShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inputValues[inputIndex++], "input history ids") &&
+			createTensor(histFeats.data(), histFeats.size() * sizeof(float), histFeatShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[inputIndex++], "input history features") &&
+			createTensor(histMask.data(), histMask.size() * sizeof(uint8_t), histMaskShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &inputValues[inputIndex++], "input history mask") &&
+			createTensor(histGlobals.data(), histGlobals.size() * sizeof(float), histGlobalShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[inputIndex++], "input history global") &&
+			createTensor(histActions.data(), histActions.size() * sizeof(int64_t), histActionShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inputValues[inputIndex++], "input history actions") &&
+			createTensor(histXY.data(), histXY.size() * sizeof(float), histXYShape, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValues[inputIndex++], "input history xy") &&
+			createTensor(histValid.data(), histValid.size() * sizeof(uint8_t), histValidShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, &inputValues[inputIndex++], "input history valid");
 
 		if (created) {
 			inputNames.insert(inputNames.end(), {
@@ -683,6 +1174,14 @@ void CNeuralAI::OnUpdate(int frame)
 				"history_valid",
 			});
 		}
+		if (created && hasOrderInput) {
+			const int64_t histOrderShape[4] = {1, H, histN, unitOrderSlots};
+			created = createTensor(histOrderIds.data(), histOrderIds.size() * sizeof(int64_t),
+				histOrderShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+				&inputValues[inputIndex++], "input history unit orders");
+			if (created)
+				inputNames.push_back("history_unit_order_ids");
+		}
 	}
 
 	if (!created) {
@@ -690,8 +1189,9 @@ void CNeuralAI::OnUpdate(int frame)
 		return;
 	}
 
-	const char* outputNames[3] = {"command_logits", "target_xy", "target_unit_logits"};
-	const bool ran = checkStatus(ort->Run(ortSession, nullptr, inputNames.data(), inputValues.data(), inputValues.size(), outputNames, 3, outputValues), "Run");
+	const char* outputNames[4] = {"command_logits", "target_xy", "target_unit_logits", "build_features"};
+	const size_t outputCount = buildFeatureDim > 0 ? 4 : 3;
+	const bool ran = checkStatus(ort->Run(ortSession, nullptr, inputNames.data(), inputValues.data(), inputValues.size(), outputNames, outputCount, outputValues), "Run");
 	releaseInputs(); // inputs can be released after Run returns
 
 	if (!ran) {
@@ -702,10 +1202,14 @@ void CNeuralAI::OnUpdate(int frame)
 	float* cmdLogits = nullptr;
 	float* targetXY = nullptr;
 	float* unitLogits = nullptr;
-	const bool gotOutputs =
+	float* buildFeatures = nullptr;
+	bool gotOutputs =
 		checkStatus(ort->GetTensorMutableData(outputValues[0], reinterpret_cast<void**>(&cmdLogits)), "output logits") &&
 		checkStatus(ort->GetTensorMutableData(outputValues[1], reinterpret_cast<void**>(&targetXY)), "output xy") &&
 		checkStatus(ort->GetTensorMutableData(outputValues[2], reinterpret_cast<void**>(&unitLogits)), "output unit logits");
+	if (gotOutputs && buildFeatureDim > 0) {
+		gotOutputs = checkStatus(ort->GetTensorMutableData(outputValues[3], reinterpret_cast<void**>(&buildFeatures)), "output build features");
+	}
 
 	if (!gotOutputs || cmdLogits == nullptr || targetXY == nullptr || unitLogits == nullptr) {
 		releaseOutputs();
@@ -759,8 +1263,11 @@ void CNeuralAI::OnUpdate(int frame)
 				bestUnitIdx = u;
 		}
 		const int targetUnitId = allUnits[bestUnitIdx].id;
+		const float* slotBuild = (buildFeatureDim > 0 && buildFeatures != nullptr)
+			? buildFeatures + slot * buildFeatureDim
+			: nullptr;
 
-		IssueCommandsForToken(token, targetUnitId, targetPos, frame, idleOwnUnits);
+		IssueCommandsForToken(token, targetUnitId, targetPos, slotBuild, frame, idleOwnUnits);
 	}
 
 	releaseOutputs();
@@ -771,6 +1278,7 @@ void CNeuralAI::OnUpdate(int frame)
 		PushHistory(
 			std::move(unitDefIds),
 			std::move(unitFeatures),
+			std::move(unitOrderIds),
 			std::move(unitMask),
 			std::move(globalFeatures),
 			firstActionClass,
@@ -780,7 +1288,7 @@ void CNeuralAI::OnUpdate(int frame)
 	}
 }
 
-void CNeuralAI::IssueCommandsForToken(const std::string& token, int targetUnitId, const float targetPos[3], int frame, const std::vector<int>& idleOwnUnits)
+void CNeuralAI::IssueCommandsForToken(const std::string& token, int targetUnitId, const float targetPos[3], const float* buildFeatures, int frame, const std::vector<int>& idleOwnUnits)
 {
 	if (idleOwnUnits.empty())
 		return;
@@ -796,15 +1304,21 @@ void CNeuralAI::IssueCommandsForToken(const std::string& token, int targetUnitId
 	};
 
 	std::string buildName;
-	if (IsTokenBuild(token, buildName)) {
-		const auto it = unitDictionary.find(buildName);
-		if (it == unitDictionary.end())
-			return;
-		const int buildDefId = it->second;
-
+	const bool generalizedBuild = (token == "build");
+	if (generalizedBuild || IsTokenBuild(token, buildName)) {
+		int fixedDefId = -1;
+		if (!generalizedBuild) {
+			const auto it = unitDictionary.find(buildName);
+			if (it == unitDictionary.end())
+				return;
+			fixedDefId = it->second;
+		}
 		for (int uid: idleOwnUnits) {
 			const int defId = cb->Unit_getDef(aiId, uid);
 			if (!cb->UnitDef_isBuilder(aiId, defId))
+				continue;
+			const int buildDefId = generalizedBuild ? SelectBuildTarget(uid, buildFeatures) : fixedDefId;
+			if (buildDefId < 0)
 				continue;
 
 			SBuildUnitCommand cmd = {};
@@ -819,7 +1333,28 @@ void CNeuralAI::IssueCommandsForToken(const std::string& token, int targetUnitId
 				break;
 		}
 		if (debug)
-			Log("[RecoilNeuralAI] build " + buildName + " -> " + std::to_string(issued));
+			Log("[RecoilNeuralAI] build " + (generalizedBuild ? std::string("(characteristics)") : buildName) + " -> " + std::to_string(issued));
+		return;
+	}
+
+	if (token == "morph") {
+		for (int uid: idleOwnUnits) {
+			const int morphCmd = FindMorphCommand(uid);
+			if (morphCmd < 0)
+				continue;
+			SCustomUnitCommand cmd = {};
+			cmd.unitId = uid;
+			cmd.groupId = -1;
+			cmd.options = 0;
+			cmd.timeOut = timeOut;
+			cmd.cmdId = morphCmd;
+			cmd.params = nullptr;
+			cmd.params_size = 0;
+			if (sendCommand(COMMAND_UNIT_CUSTOM, &cmd))
+				break;
+		}
+		if (debug)
+			Log("[RecoilNeuralAI] morph -> " + std::to_string(issued));
 		return;
 	}
 

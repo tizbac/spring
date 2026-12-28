@@ -29,6 +29,8 @@ class CPlayer;
 class CAIDataset
 {
 public:
+	static constexpr int UNIT_ORDER_SLOTS = 3;
+
 	CAIDataset() = default;
 	~CAIDataset();
 
@@ -70,12 +72,23 @@ private:
 		float attackRange = 0.0f;
 		float attackPower = 0.0f;
 		float buildPower = 0.0f;
+
+		// Per-unit active/queued commands (v2). Only captured for own units.
+		int32_t orderCmdIds[UNIT_ORDER_SLOTS] = {};
+		int32_t orderTargetUnitId = -1;
+		float orderTargetPos[2] = {0.0f, 0.0f};
+		uint8_t orderSlotFlags[UNIT_ORDER_SLOTS] = {};
+		uint8_t orderQueueCount = 0;
+		uint8_t orderTargetKind = 0; // 0=none, 1=position, 2=unit
+		uint8_t orderFlags = 0;
+		uint16_t orderReserved = 0;
 	};
 
 	struct CommandRecord {
 		int32_t cmdId = 0;
 		uint8_t options = 0;
 		uint8_t numParams = 0;
+		uint16_t flags = 0; // bit 0 = canonical/generalized morph command
 		float params[MAX_COMMAND_PARAMS] = {};
 		int32_t targetUnitId = -1;
 		float targetPos[3] = {0.0f, 0.0f, 0.0f};
@@ -111,6 +124,7 @@ private:
 	static std::string MakeGameDirName(const std::string& replayPath);
 	static void WriteHeader(std::ofstream& out, int stride);
 	static void WriteSample(std::ofstream& out, const SampleRecord& sample);
+	static void WriteMapFile(const std::string& path);
 	static void WriteMetaJson(const std::string& path, const std::string& replayPath, const std::string& gameIdHex, int stride, const std::vector<unsigned char>& winners, const std::vector<PlayerWriter>& writers);
 
 	bool CapturePlayer(PlayerWriter& writer, PendingSample& pending, int frameNum);

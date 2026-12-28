@@ -68,6 +68,8 @@ def write_meta_files(checkpoint: dict, meta_json_path: Path, meta_txt_path: Path
         "unknown_unit_token": checkpoint.get("unknown_unit_token", "<UNK>"),
         "unknown_unit_index": int(checkpoint.get("unknown_unit_index", 1)),
         "build_command_unit_ids": checkpoint.get("build_command_unit_ids", {}),
+        "unit_build_features": checkpoint.get("unit_build_features", {}),
+        "unit_commander": checkpoint.get("unit_commander", {}),
         "coordinate_normalization": checkpoint.get(
             "coordinate_normalization",
             "positions and command targets are x/map_width, z/map_height in [0,1]",
@@ -83,6 +85,10 @@ def write_meta_files(checkpoint: dict, meta_json_path: Path, meta_txt_path: Path
         f"MAX_COMMANDS {int(config['max_commands'])}",
         f"HISTORY_STEPS {int(config.get('history_steps', 0))}",
         f"UNKNOWN_UNIT_INDEX {int(meta['unknown_unit_index'])}",
+        f"UNIT_ORDER_SLOTS {int(config.get('unit_order_slots', 0))}",
+        f"MAP_GRID_SIZE {int(config.get('map_grid_size', 0))}",
+        f"MAP_FEATURE_DIM {int(config.get('map_feature_dim', 0))}",
+        f"BUILD_FEATURE_DIM {int(config.get('build_feature_dim', 0))}",
     ]
     for name, idx in sorted(unit_vocab.items(), key=lambda kv: kv[1]):
         lines.append(f"UNIT_VOCAB {int(idx)} {name}")
@@ -92,6 +98,10 @@ def write_meta_files(checkpoint: dict, meta_json_path: Path, meta_txt_path: Path
         lines.append(f"UNIT_TOKEN_ID {idx} {int(unit_id)}")
     for name, vals in unit_static.items():
         lines.append("UNIT_STATIC {} {}".format(name, " ".join(f"{float(v):.8g}" for v in vals)))
+    for name, vals in checkpoint.get("unit_build_features", {}).items():
+        lines.append("UNIT_BUILD_FEATURE {} {}".format(name, " ".join(f"{float(v):.8g}" for v in vals)))
+    for name, is_commander in checkpoint.get("unit_commander", {}).items():
+        lines.append(f"UNIT_COMMANDER {name} {1 if is_commander else 0}")
     meta_txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -113,8 +123,18 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
     unit_mask = torch.ones((batch, num_units), dtype=torch.bool)
     global_features = torch.randn((batch, config.global_feature_dim), dtype=torch.float32)
 
+    order_slots = int(getattr(config, "unit_order_slots", 0))
+    map_feature_dim = int(getattr(config, "map_feature_dim", 0))
+    map_grid_size = int(getattr(config, "map_grid_size", 0))
+    map_cells = map_grid_size * map_grid_size
+    build_feature_dim = int(getattr(config, "build_feature_dim", 0))
+    unit_order_ids = torch.zeros((batch, num_units, order_slots), dtype=torch.long)
+    map_features = torch.zeros((batch, map_cells, map_feature_dim), dtype=torch.float32)
+    map_mask = torch.ones((batch, map_cells), dtype=torch.bool)
+
     hist_steps = int(getattr(config, "history_steps", 0))
     history_inputs = []
+    base_inputs = [unit_def_ids, unit_features, unit_mask, global_features]
     input_names = ["unit_def_ids", "unit_features", "unit_mask", "global_features"]
     dynamic_axes = {
         "unit_def_ids": {0: "batch", 1: "num_units"},
@@ -125,6 +145,19 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
         "target_xy": {0: "batch"},
         "target_unit_logits": {0: "batch", 2: "num_units"},
     }
+    if order_slots > 0:
+        base_inputs.append(unit_order_ids)
+        input_names.append("unit_order_ids")
+        dynamic_axes["unit_order_ids"] = {0: "batch", 1: "num_units"}
+    if map_feature_dim > 0 and map_cells > 0:
+        base_inputs.extend([map_features, map_mask])
+        input_names.extend(["map_features", "map_mask"])
+        dynamic_axes.update({
+            "map_features": {0: "batch"},
+            "map_mask": {0: "batch"},
+        })
+    if build_feature_dim > 0:
+        dynamic_axes["build_features"] = {0: "batch"}
     if hist_steps > 0:
         hist_units = 32
         history_inputs = [
@@ -154,6 +187,10 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
             "history_action_xy": {0: "batch"},
             "history_valid": {0: "batch"},
         })
+        if order_slots > 0:
+            history_inputs.append(torch.zeros((batch, hist_steps, hist_units, order_slots), dtype=torch.long))
+            input_names.append("history_unit_order_ids")
+            dynamic_axes["history_unit_order_ids"] = {0: "batch", 2: "history_units"}
 
     class ExportWrapper(torch.nn.Module):
         """ONNX-friendly wrapper using the same weights as CommandTransformer.
@@ -255,9 +292,12 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
                 x = self.inner.decoder.norm(x)
             return x
 
-        def _history_tokens(self, ids, feats, mask, globals_, actions, xy, valid):
+        def _history_tokens(self, ids, feats, mask, globals_, actions, xy, valid, order_ids=None):
             inner = self.inner
             hist_tokens = inner.unit_def_embed(ids) + inner.unit_feature_proj(feats)
+            order_emb = inner._order_token_embedding(order_ids)
+            if order_emb is not None:
+                hist_tokens = hist_tokens + order_emb
             mask_f = mask.unsqueeze(-1).to(hist_tokens.dtype)
             counts = mask_f.sum(dim=2).clamp(min=1.0)
             mean_unit = (hist_tokens * mask_f).sum(dim=2) / counts
@@ -274,6 +314,9 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
             unit_features,
             unit_mask,
             global_features,
+            unit_order_ids=None,
+            map_features=None,
+            map_mask=None,
             history_unit_def_ids=None,
             history_unit_features=None,
             history_unit_mask=None,
@@ -281,14 +324,31 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
             history_action_classes=None,
             history_action_xy=None,
             history_valid=None,
+            history_unit_order_ids=None,
         ):
             inner = self.inner
             unit_tokens = inner.unit_def_embed(unit_def_ids) + inner.unit_feature_proj(unit_features)
+            order_emb = inner._order_token_embedding(unit_order_ids)
+            if order_emb is not None:
+                unit_tokens = unit_tokens + order_emb
             unit_tokens = unit_tokens * unit_mask.unsqueeze(-1).to(unit_tokens.dtype)
             global_token = inner.global_feature_proj(global_features).unsqueeze(1)
-            seq = torch.cat([global_token, unit_tokens], dim=1)
-            global_mask = torch.ones((seq.shape[0], 1), dtype=torch.bool, device=seq.device)
-            valid_mask = torch.cat([global_mask, unit_mask], dim=1)
+            seq_parts = [global_token]
+            global_mask = torch.ones((seq_parts[0].shape[0], 1), dtype=torch.bool, device=seq_parts[0].device)
+            mask_parts = [global_mask]
+            map_count = 0
+            if inner.config.map_feature_dim > 0:
+                map_tokens = inner.map_feature_proj(map_features)
+                if map_mask is None:
+                    map_mask = torch.ones(map_features.shape[:2], dtype=torch.bool, device=map_features.device)
+                map_tokens = map_tokens * map_mask.unsqueeze(-1).to(map_tokens.dtype)
+                seq_parts.append(map_tokens)
+                mask_parts.append(map_mask)
+                map_count = map_features.shape[1]
+            seq_parts.append(unit_tokens)
+            mask_parts.append(unit_mask)
+            seq = torch.cat(seq_parts, dim=1)
+            valid_mask = torch.cat(mask_parts, dim=1)
 
             if inner.config.history_steps > 0:
                 hist_tokens = self._history_tokens(
@@ -299,6 +359,7 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
                     history_action_classes,
                     history_action_xy,
                     history_valid,
+                    history_unit_order_ids,
                 )
                 seq = torch.cat([seq, hist_tokens], dim=1)
                 valid_mask = torch.cat([valid_mask, history_valid], dim=1)
@@ -310,11 +371,14 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
 
             command_logits = inner.command_head(decoded)
             target_xy = torch.sigmoid(inner.target_xy_head(decoded))
-            unit_memory = memory[:, 1:1 + unit_def_ids.shape[1], :]
+            unit_memory = memory[:, 1 + map_count:1 + map_count + unit_def_ids.shape[1], :]
             q = inner.pointer_query(decoded)
             k = inner.pointer_key(unit_memory)
             pointer_logits = torch.matmul(q, k.transpose(1, 2)) / (inner.config.d_model ** 0.5)
             pointer_logits = pointer_logits.masked_fill(~unit_mask.unsqueeze(1), -1.0e9)
+            if inner.config.build_feature_dim > 0:
+                build_features = torch.sigmoid(inner.build_feature_head(decoded))
+                return command_logits, target_xy, pointer_logits, build_features
             return command_logits, target_xy, pointer_logits
 
     wrapper = ExportWrapper(model).eval()
@@ -328,14 +392,17 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
             torch.backends.mha.set_fastpath_enabled(False)
         except Exception:
             old_fastpath = None
+    output_names = ["command_logits", "target_xy", "target_unit_logits"]
+    if build_feature_dim > 0:
+        output_names.append("build_features")
     try:
         with torch.no_grad():
             torch.onnx.export(
                 wrapper,
-                (unit_def_ids, unit_features, unit_mask, global_features, *history_inputs),
+                (*base_inputs, *history_inputs),
                 str(onnx_path),
                 input_names=input_names,
-                output_names=["command_logits", "target_xy", "target_unit_logits"],
+                output_names=output_names,
                 dynamic_axes=dynamic_axes,
                 opset_version=opset,
                 do_constant_folding=True,
@@ -363,13 +430,27 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
             mask2 = torch.ones((1, n2), dtype=torch.bool)
             mask2[0, 10:] = False
             glob2 = torch.randn((1, config.global_feature_dim), dtype=torch.float32)
-            hist2 = []
+            pt_inputs = [ids2, feat2, mask2, glob2]
             ort_inputs = {
                 "unit_def_ids": ids2.numpy().astype(np.int64),
                 "unit_features": feat2.numpy().astype(np.float32),
                 "unit_mask": mask2.numpy().astype(np.bool_),
                 "global_features": glob2.numpy().astype(np.float32),
             }
+            vocab_size = max(1, len(checkpoint.get("command_vocab", [])))
+            if order_slots > 0:
+                order2 = torch.zeros((1, n2, order_slots), dtype=torch.long)
+                order2[0, :5, 0] = min(3, vocab_size - 1)
+                order2[0, :2, 1] = min(5, vocab_size - 1)
+                pt_inputs.append(order2)
+                ort_inputs["unit_order_ids"] = order2.numpy().astype(np.int64)
+            if map_feature_dim > 0 and map_cells > 0:
+                map2 = torch.rand((1, map_cells, map_feature_dim), dtype=torch.float32)
+                map_mask2 = torch.ones((1, map_cells), dtype=torch.bool)
+                map_mask2[0, 0] = False
+                pt_inputs.extend([map2, map_mask2])
+                ort_inputs["map_features"] = map2.numpy().astype(np.float32)
+                ort_inputs["map_mask"] = map_mask2.numpy().astype(np.bool_)
             if hist_steps > 0:
                 hist_units = 11
                 hist2 = [
@@ -377,12 +458,13 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
                     torch.randn((1, hist_steps, hist_units, config.unit_feature_dim), dtype=torch.float32),
                     torch.ones((1, hist_steps, hist_units), dtype=torch.bool),
                     torch.randn((1, hist_steps, config.global_feature_dim), dtype=torch.float32),
-                    torch.ones((1, hist_steps), dtype=torch.long),
+                    torch.arange(hist_steps, dtype=torch.long).remainder(vocab_size).view(1, hist_steps),
                     torch.rand((1, hist_steps, 2), dtype=torch.float32),
                     torch.ones((1, hist_steps), dtype=torch.bool),
                 ]
                 hist2[2][0, 0, 5:] = False
                 hist2[6][0, 0] = False
+                pt_inputs.extend(hist2)
                 ort_inputs.update({
                     "history_unit_def_ids": hist2[0].numpy().astype(np.int64),
                     "history_unit_features": hist2[1].numpy().astype(np.float32),
@@ -392,13 +474,16 @@ def export_checkpoint(checkpoint_path: str | Path, out_arg: str, verify: bool = 
                     "history_action_xy": hist2[5].numpy().astype(np.float32),
                     "history_valid": hist2[6].numpy().astype(np.bool_),
                 })
+                if order_slots > 0:
+                    hist_order2 = torch.zeros((1, hist_steps, hist_units, order_slots), dtype=torch.long)
+                    pt_inputs.append(hist_order2)
+                    ort_inputs["history_unit_order_ids"] = hist_order2.numpy().astype(np.int64)
             with torch.no_grad():
-                pt_logits, pt_xy, pt_unit = wrapper(ids2, feat2, mask2, glob2, *hist2)
-            ort_logits, ort_xy, ort_unit = session.run(None, ort_inputs)
+                pt_outputs = tuple(tensor.numpy() for tensor in wrapper(*pt_inputs))
+            ort_outputs = tuple(session.run(None, ort_inputs))
             max_err = max(
-                float(np.max(np.abs(ort_logits - pt_logits.numpy()))),
-                float(np.max(np.abs(ort_xy - pt_xy.numpy()))),
-                float(np.max(np.abs(ort_unit - pt_unit.numpy()))),
+                float(np.max(np.abs(ort_output - pt_output)))
+                for ort_output, pt_output in zip(ort_outputs, pt_outputs)
             )
             print(f"[aitrain] ONNX Runtime verification OK (max abs diff={max_err:.2e})")
         except ImportError:

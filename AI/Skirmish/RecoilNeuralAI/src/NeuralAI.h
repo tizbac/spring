@@ -35,23 +35,34 @@ private:
 	void Log(const std::string& message) const;
 	void OnUpdate(int frame);
 	void RunInference(int frame);
-	void IssueCommandsForToken(const std::string& token, int targetUnitId, const float targetPos[3], int frame, const std::vector<int>& idleOwnUnits);
+	void IssueCommandsForToken(const std::string& token, int targetUnitId, const float targetPos[3],
+		const float* buildFeatures, int frame, const std::vector<int>& idleOwnUnits);
 	float GroundHeight(float x, float z) const;
+	void SampleTerrain(float x, float z, float out[4]) const;
+	void BuildMapFeatures();
+	int OrderTokenIndex(int cmdId, int unitId) const;
+	int SelectBuildTarget(int builderUnitId, const float* buildFeatures) const;
+	std::vector<float> BuildFeaturesForDef(int defId) const;
+	int FindMorphCommand(int unitId) const;
+	bool IsCommanderDef(int defId) const;
 
 	struct HistoryFrame {
 		std::vector<int64_t> unitDefIds;
 		std::vector<float> unitFeatures;
+		std::vector<int64_t> unitOrderIds;
 		std::vector<uint8_t> unitMask;
 		std::vector<float> globalFeatures;
 		int actionClass = 0;
 		float actionXY[2] = {0.0f, 0.0f};
 	};
 	void PushHistory(std::vector<int64_t>&& unitDefIds, std::vector<float>&& unitFeatures,
-		std::vector<uint8_t>&& unitMask, std::vector<float>&& globalFeatures,
+		std::vector<int64_t>&& unitOrderIds, std::vector<uint8_t>&& unitMask,
+		std::vector<float>&& globalFeatures,
 		int actionClass, float actionX, float actionY);
 
 	static float SafeLog(float value);
 	static bool IsTokenBuild(const std::string& token, std::string& name);
+	static int CommandObjectParamIndex(int cmdId, int numParams);
 
 private:
 	int aiId = -1;
@@ -69,17 +80,31 @@ private:
 	int maxCommands = 4;
 	int historySteps = 0;
 	int unknownUnitIndex = 1;
+	int unitOrderSlots = 0;
+	int mapGridSize = 0;
+	int mapFeatureDim = 0;
+	int buildFeatureDim = 0;
 	std::deque<HistoryFrame> historyFrames;
 	std::unordered_map<std::string, int> unitVocab;
 	std::vector<std::string> commandVocab;
+	std::unordered_map<std::string, int> commandTokenToIndex;
 	std::vector<int> tokenToUnitId;
 	std::unordered_map<std::string, int> unitDictionary;
 	std::unordered_map<std::string, std::array<float, 8>> unitStatic;
+	std::unordered_map<std::string, std::vector<float>> unitBuildFeatures;
+	std::unordered_map<std::string, bool> unitCommander;
 
 	// runtime / map info
 	int mapSqWidth = 0;
 	int mapSqHeight = 0;
 	std::vector<float> heightMap;
+	float mapMinHeight = 0.0f;
+	float mapMaxHeight = 0.0f;
+	std::vector<uint8_t> metalMap;
+	int metalMapWidth = 0;
+	int metalMapHeight = 0;
+	std::vector<float> mapFeatures;
+	bool mapFeaturesValid = false;
 	int metalId = 0;
 	int energyId = 1;
 	int myTeam = -1;

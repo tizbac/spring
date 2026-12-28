@@ -27,8 +27,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 GAME_SPEED = 30
 SAMPLE_MAGIC = b"AITRAIN1"
 SAMPLE_HEADER_SIZE = 44
-UNIT_RECORD_SIZE = 64
+UNIT_RECORD_SIZE_V1 = 64
+UNIT_RECORD_SIZE_V2 = 96
 COMMAND_FIXED_SIZE = 60
+EXTRACT_MARKER_FORMAT = "aitrain-extract-done-v2"
 FRAME_RE = re.compile(rb"\[f=(\d+)\]")
 
 
@@ -73,7 +75,11 @@ def validate_samples_file(path: Path) -> bool:
                 if mm[:8] != SAMPLE_MAGIC:
                     return False
                 version, _stride = struct.unpack_from("<II", mm, 8)
-                if version != 1:
+                if version == 1:
+                    unit_record_size = UNIT_RECORD_SIZE_V1
+                elif version == 2:
+                    unit_record_size = UNIT_RECORD_SIZE_V2
+                else:
                     return False
                 size = len(mm)
                 pos = 16
@@ -81,7 +87,7 @@ def validate_samples_file(path: Path) -> bool:
                     if pos + SAMPLE_HEADER_SIZE > size:
                         return False
                     _frame, num_units, num_commands = struct.unpack_from("<iII", mm, pos)
-                    p = pos + SAMPLE_HEADER_SIZE + int(num_units) * UNIT_RECORD_SIZE
+                    p = pos + SAMPLE_HEADER_SIZE + int(num_units) * unit_record_size
                     if p > size:
                         return False
                     for _ in range(int(num_commands)):
@@ -106,7 +112,7 @@ def extraction_is_complete(out_root: Path, replay: Path) -> bool:
     if marker.is_file():
         try:
             info = json.loads(marker.read_text(encoding="utf-8"))
-            if Path(info.get("replay", "")) == replay.resolve():
+            if info.get("format") == EXTRACT_MARKER_FORMAT and Path(info.get("replay", "")) == replay.resolve():
                 return True
         except Exception:
             pass
@@ -126,6 +132,11 @@ def extraction_is_complete(out_root: Path, replay: Path) -> bool:
     except Exception:
         return False
 
+    map_info = meta.get("map", {})
+    map_file = map_info.get("file")
+    if not map_file or not (game_dir / map_file).is_file():
+        return False
+
     players = meta.get("players", [])
     for player in players:
         samples_file = player.get("samples_file")
@@ -143,7 +154,7 @@ def write_marker(out_root: Path, replay: Path) -> None:
     game_dir.mkdir(parents=True, exist_ok=True)
     st = replay.stat()
     info = {
-        "format": "aitrain-extract-done-v1",
+        "format": EXTRACT_MARKER_FORMAT,
         "replay": str(replay.resolve()),
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
