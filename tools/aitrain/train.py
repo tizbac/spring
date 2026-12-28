@@ -46,6 +46,7 @@ from dataset import (
     UnitDefInfo,
     build_index,
     command_token,
+    discover_games,
     load_game_map,
     read_sample,
 )
@@ -217,15 +218,23 @@ def build_order_features(units: np.ndarray, game: GameMeta) -> np.ndarray:
     return out
 
 
-def build_order_ids(units: np.ndarray, game: GameMeta, command_to_id: Dict[str, int]) -> np.ndarray:
+def build_order_ids(
+    units: np.ndarray,
+    game: GameMeta,
+    command_to_id: Dict[str, int],
+    ignore_command_ids: Optional[set] = None,
+) -> np.ndarray:
     n = len(units)
     out = np.zeros((n, UNIT_ORDER_SLOTS), dtype=np.int64)
+    ignored = ignore_command_ids or set()
     if n == 0 or "order_queue_count" not in units.dtype.names:
         return out
     for i, unit in enumerate(units):
         count = min(int(unit["order_queue_count"]), UNIT_ORDER_SLOTS)
         for slot in range(count):
             cmd_id = int(unit["order_cmd_ids"][slot])
+            if cmd_id in ignored:
+                continue
             flags = int(unit["order_slot_flags"][slot])
             token = command_token(cmd_id, game, flags)
             out[i, slot] = command_to_id.get(token, 0)
@@ -375,6 +384,7 @@ class ReplayCommandDataset(Dataset):
         max_commands: int,
         history_steps: int = 0,
         all_samples: Optional[Sequence[SampleIndex]] = None,
+        ignore_command_ids: Optional[set] = None,
     ):
         self.samples = list(samples)
         self.unit_vocab = unit_vocab
@@ -383,6 +393,7 @@ class ReplayCommandDataset(Dataset):
         self.max_units = max_units
         self.max_commands = max_commands
         self.history_steps = max(0, int(history_steps))
+        self.ignore_command_ids = set(ignore_command_ids or ())
 
         self._game_table_cache: Dict[Path, Tuple[np.ndarray, np.ndarray, int]] = {}
         self._map_data_cache: Dict[Path, Optional[GameMap]] = {}
@@ -394,7 +405,7 @@ class ReplayCommandDataset(Dataset):
         source = all_samples if all_samples is not None else samples
         for sample in source:
             self._sequence_lookup.setdefault(sample.path, {})[sample.seq_index] = sample
-            if sample.num_commands > 0:
+            if sample_has_commands(sample):
                 self._command_sequences.setdefault(sample.path, []).append(sample.seq_index)
         for seqs in self._command_sequences.values():
             seqs.sort()
@@ -474,7 +485,7 @@ class ReplayCommandDataset(Dataset):
         else:
             unit_def_ids = np.zeros(0, dtype=np.int64)
         unit_features = build_unit_features(units, game, static_table, map_data)
-        unit_order_ids = build_order_ids(units, game, self.command_to_id)
+        unit_order_ids = build_order_ids(units, game, self.command_to_id, self.ignore_command_ids)
         map_features, map_mask = self._map_tokens(game)
         global_features = build_global_features(raw["resources"], game)
 
@@ -491,8 +502,13 @@ class ReplayCommandDataset(Dataset):
         map_w = max(game.map_width, 1.0)
         map_h = max(game.map_height, 1.0)
 
-        for slot, command in enumerate(raw["commands"][:k]):
-            token = sample_index.command_tokens[slot] if slot < len(sample_index.command_tokens) else NOOP_TOKEN
+        slot = 0
+        for cmd_pos, command in enumerate(raw["commands"]):
+            if slot >= k:
+                break
+            token = sample_index.command_tokens[cmd_pos] if cmd_pos < len(sample_index.command_tokens) else NOOP_TOKEN
+            if not token:
+                continue  # ignored command (e.g. automated FIGHT spam)
             command_classes[slot] = self.command_to_id.get(token, 0)
 
             cmd_id = int(command["cmd_id"])
@@ -512,6 +528,7 @@ class ReplayCommandDataset(Dataset):
                 target_xy[slot, 0] = _clamp(tx / map_w, 0.0, 1.0)
                 target_xy[slot, 1] = _clamp(tz / map_h, 0.0, 1.0)
                 target_xy_valid[slot] = True
+            slot += 1
 
         result = {
             "unit_def_ids": torch.from_numpy(unit_def_ids),
@@ -562,14 +579,18 @@ class ReplayCommandDataset(Dataset):
                     prev_safe = np.clip(prev_def_ids, 0, prev_max_def)
                     hist_ids[slot, :prev_n] = prev_vocab[prev_safe]
                     hist_feats[slot, :prev_n] = build_unit_features(prev_units, prev_game, prev_static, prev_map_data)
-                    hist_orders[slot, :prev_n] = build_order_ids(prev_units, prev_game, self.command_to_id)
+                    hist_orders[slot, :prev_n] = build_order_ids(prev_units, prev_game, self.command_to_id, self.ignore_command_ids)
                     hist_mask[slot, :prev_n] = True
                 hist_glob[slot] = build_global_features(prev_raw["resources"], prev_game)
-                if prev_idx.command_tokens:
-                    token = prev_idx.command_tokens[0]
+                first_cmd_pos = next(
+                    (i for i, token in enumerate(prev_idx.command_tokens) if token),
+                    None,
+                )
+                if first_cmd_pos is not None:
+                    token = prev_idx.command_tokens[first_cmd_pos]
                     hist_actions[slot] = self.command_to_id.get(token, 0)
-                    if prev_raw["commands"]:
-                        cmd = prev_raw["commands"][0]
+                    if first_cmd_pos < len(prev_raw["commands"]):
+                        cmd = prev_raw["commands"][first_cmd_pos]
                         if int(cmd["target_unit_id"]) < 0 and int(cmd["num_params"]) >= 3:
                             tx, _ty, tz = cmd["target_pos"]
                             pw = max(prev_game.map_width, 1.0)
@@ -701,6 +722,10 @@ def split_samples(samples: Sequence[SampleIndex], val_fraction: float, seed: int
     return train, val
 
 
+def sample_has_commands(sample: SampleIndex) -> bool:
+    return any(bool(token) for token in sample.command_tokens)
+
+
 def limit_noop_samples(
     samples: Sequence[SampleIndex],
     max_noop_fraction: float,
@@ -712,8 +737,8 @@ def limit_noop_samples(
     that may contain no commands (0..1; 1 disables the limit).  Returns
     (kept_samples, command_samples, kept_noop, total_noop).
     """
-    command_samples = [s for s in samples if s.num_commands > 0]
-    noop_samples = [s for s in samples if s.num_commands == 0]
+    command_samples = [s for s in samples if sample_has_commands(s)]
+    noop_samples = [s for s in samples if not sample_has_commands(s)]
     total_noop = len(noop_samples)
     if not noop_samples or not command_samples or max_noop_fraction >= 1.0:
         return list(samples), len(command_samples), total_noop, total_noop
@@ -730,7 +755,7 @@ def limit_noop_samples(
     keep_ids = {id(noop_samples[i]) for i in kept_noop_indices[:max_noop]}
     kept = [
         s for s in samples
-        if s.num_commands > 0 or id(s) in keep_ids
+        if sample_has_commands(s) or id(s) in keep_ids
     ]
     return kept, len(command_samples), len(keep_ids), total_noop
 
@@ -907,6 +932,32 @@ STANDARD_COMMAND_NAMES: Dict[int, str] = {
 }
 
 
+def resolve_ignored_command_ids(games: Sequence[GameMeta], specs: Sequence[str]) -> set:
+    name_to_id: Dict[str, int] = {}
+    for game in games:
+        for cmd_id, name in game.command_names.items():
+            name_to_id.setdefault(name.strip().lower(), cmd_id)
+    for cmd_id, name in STANDARD_COMMAND_NAMES.items():
+        name_to_id.setdefault(name.strip().lower(), cmd_id)
+    ignored: set = set()
+    for spec in specs:
+        raw = str(spec).strip()
+        if not raw:
+            continue
+        value = raw[4:] if raw.lower().startswith("cmd:") else raw
+        try:
+            ignored.add(int(value))
+            continue
+        except ValueError:
+            pass
+        cmd_id = name_to_id.get(raw.lower())
+        if cmd_id is None:
+            print(f"[aitrain] warning: unknown --ignore-commands value ignored: {raw}")
+        else:
+            ignored.add(cmd_id)
+    return ignored
+
+
 def command_display_name(token: str, games: Sequence[GameMeta]) -> str:
     if token in (NOOP_TOKEN, BUILD_TOKEN, MORPH_TOKEN):
         return token
@@ -938,8 +989,14 @@ def print_command_table(
     """Print the number of training command samples per command type."""
     counts: Counter = Counter()
     for sample in samples:
-        for token in sample.command_tokens[:max_commands]:
+        seen_in_sample = 0
+        for token in sample.command_tokens:
+            if not token:
+                continue
+            if seen_in_sample >= max_commands:
+                break
             counts[token] += 1
+            seen_in_sample += 1
 
     total_slots = len(samples) * max_commands
     noop_count = max(0, total_slots - sum(counts.values()))
@@ -1102,6 +1159,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Also train on losing players present in all-players extracted datasets",
     )
+    parser.add_argument(
+        "--ignore-commands",
+        nargs="*",
+        default=["cmd:16"],
+        metavar="CMD",
+        help="Command ids, cmd:<id> tokens or names to drop from training "
+             "(default: cmd:16 / Fight for automated LuaUI spam; pass no values to disable)",
+    )
     parser.add_argument("--out", default="checkpoints/aitrain", help="Checkpoint output directory")
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -1180,8 +1245,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16)) if device.type == "cuda" else None
     print(f"[aitrain] device={device} amp={amp_dtype} batch_size={args.batch_size} workers={args.workers}")
 
+    preview_games = discover_games(args.data)
+    ignore_command_ids = resolve_ignored_command_ids(preview_games, args.ignore_commands)
+    if ignore_command_ids:
+        names = []
+        for cid in sorted(ignore_command_ids):
+            labels = {g.command_names.get(cid) for g in preview_games if g.command_names.get(cid)}
+            labels.add(STANDARD_COMMAND_NAMES.get(cid, ""))
+            name = next((label for label in labels if label), "")
+            names.append(f"{cid} ({name})" if name else str(cid))
+        print(f"[aitrain] ignoring command ids: {', '.join(names)}")
     samples, unit_vocab, command_vocab, games = build_index(
-        args.data, include_losing=args.include_losing_players,
+        args.data,
+        include_losing=args.include_losing_players,
+        ignore_command_ids=ignore_command_ids,
     )
     partial_count = sum(1 for s in samples if s.partial)
     print(f"[aitrain] found {len(games)} game(s), {len(samples)} sample(s), "
@@ -1315,10 +1392,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     train_dataset = ReplayCommandDataset(
         train_indices, unit_vocab, command_vocab, args.max_units, args.max_commands,
         history_steps=args.history, all_samples=samples,
+        ignore_command_ids=ignore_command_ids,
     )
     val_dataset = ReplayCommandDataset(
         val_indices, unit_vocab, command_vocab, args.max_units, args.max_commands,
         history_steps=args.history, all_samples=samples,
+        ignore_command_ids=ignore_command_ids,
     )
 
     def make_loader(dataset, shuffle: bool):

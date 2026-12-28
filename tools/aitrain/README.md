@@ -244,10 +244,19 @@ or unhandled unit names from another game map to the explicit `<UNK>` token
 build power and other continuous characteristics are still encoded and used by
 the transformer.
 
+Some LuaUI widgets issue automated orders; notably Tech Annihilation's
+`auto_reclaim_heal_assist-comless.lua` gives idle reclaimers a `CMD.FIGHT`
+order at their own position every second, and `unit_immobile_builder.lua`
+does the same for immobile builders. Training filters `cmd:16` (`Fight`) by
+default via `--ignore-commands cmd:16` (also accepts ids/names like `16` or
+`Fight`; pass `--ignore-commands` with no values to keep it). Ignored commands
+are excluded from the vocabulary, command slots, order queue features and
+history/no-command accounting.
+
 Useful options: `--val-fraction`, `--seed`, `--batch-size`, `--workers`,
 `--prefetch-factor`, `--amp`, `--lr`, `--max-units`, `--max-commands`,
-`--history`, `--noop-weight`, `--include-losing-players`, `--device`,
-`--resume`, `--no-resume`, `--export-onnx`.
+`--history`, `--noop-weight`, `--include-losing-players`, `--ignore-commands`,
+`--device`, `--resume`, `--no-resume`, `--export-onnx`.
 
 ## 4. Export ONNX and run the AI in-game
 

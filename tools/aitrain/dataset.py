@@ -330,10 +330,15 @@ def command_token(cmd_id: int, meta: GameMeta, flags: int = 0) -> str:
     return f"cmd:{cmd_id}"
 
 
-def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Set[str]]:
+def scan_samples_file(
+    path: Path,
+    meta: GameMeta,
+    ignore_command_ids: Optional[Set[int]] = None,
+) -> Tuple[List[SampleIndex], Set[str]]:
     """Build an offset index for a samples.bin file and collect command vocabulary."""
     if not path.is_file():
         return [], set()
+    ignored = ignore_command_ids or set()
 
     indices: List[SampleIndex] = []
     observed_tokens: Set[str] = {NOOP_TOKEN}
@@ -402,7 +407,10 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
                             break
                         cmd_pos = cmd_end
                         actual_commands += 1
-                        tokens_list.append(command_token(int(cmd_id), meta, int(cmd_flags)))
+                        if int(cmd_id) in ignored:
+                            tokens_list.append("")
+                        else:
+                            tokens_list.append(command_token(int(cmd_id), meta, int(cmd_flags)))
                     tokens = tuple(tokens_list)
                     next_pos = cmd_pos
                     if truncated_commands or actual_commands < int(header_commands):
@@ -410,7 +418,7 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
                         # Do not attempt to parse past a truncated command record.
                         next_pos = file_size
 
-                observed_tokens.update(tokens)
+                observed_tokens.update(t for t in tokens if t)
                 player = PlayerInfo(-1, "", -1, -1, True, "")
                 indices.append(
                     SampleIndex(
@@ -440,6 +448,7 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
 def build_index(
     data_roots: Sequence[os.PathLike | str],
     include_losing: bool = False,
+    ignore_command_ids: Optional[Set[int]] = None,
 ) -> Tuple[List[SampleIndex], Dict[str, int], List[str], List[GameMeta]]:
     """Discover all games, players and samples, building global unit/command vocabularies.
 
@@ -467,7 +476,7 @@ def build_index(
             if not player.won and not include_losing:
                 continue
             path = game.game_dir / player.samples_file
-            player_indices, seen = scan_samples_file(path, game)
+            player_indices, seen = scan_samples_file(path, game, ignore_command_ids)
             command_tokens.update(seen)
             for idx in player_indices:
                 idx.player = player
