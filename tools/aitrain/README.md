@@ -308,7 +308,24 @@ For quick local testing without packing the model into the game files, set
 defaults to the sibling `model_meta.txt` (`model.onnx` -> `model_meta.txt`) and
 can be overridden with `RECOIL_NEURAL_META=/path/to/model_meta.txt`.
 
-## 5. Launch a 1v1 game versus the AI
+## 5. Browse training data with the GUI viewer
+
+`tools/aitrain/viewer.py` starts a local browser-based viewer for extracted
+datasets:
+
+```bash
+python tools/aitrain/viewer.py   --data /home/tiziano/aitrain_datasets_v3   --port 8765   --open
+```
+
+It renders the map height/metal preview, visible units (own/allied/enemy/
+neutral/commander/selected), current unit order targets, and command target
+arrows. Use the sidebar to switch games/players, scrub or play samples, jump
+only between command-bearing frames, reload the dataset directory, and toggle
+layers; the right panel lists the sample's commands (with names, targets and
+selected counts) and units, with click-to-highlight for units and commands.
+Left/Right arrows step samples and Space toggles playback.
+
+## 6. Launch a 1v1 game versus the AI
 
 `tools/aitrain/play_vs_ai.py` generates a start script (human on team 0, the AI
 on team 1) and launches the engine:
