@@ -146,6 +146,7 @@ class GameMeta:
     players: List[PlayerInfo]
     unit_defs: Dict[int, UnitDefInfo]
     map_file: str = ""
+    command_names: Dict[int, str] = field(default_factory=dict)
     raw: dict = field(default_factory=dict)
 
     @property
@@ -228,6 +229,12 @@ def load_game_meta(game_dir: Path) -> GameMeta:
     ]
 
     map_info = raw.get("map", {})
+    command_names: Dict[int, str] = {}
+    for cmd_id, name in raw.get("command_names", {}).items():
+        try:
+            command_names[int(cmd_id)] = str(name)
+        except (TypeError, ValueError):
+            pass
     return GameMeta(
         game_dir=game_dir,
         replay=str(raw.get("replay", "")),
@@ -239,6 +246,7 @@ def load_game_meta(game_dir: Path) -> GameMeta:
         players=players,
         unit_defs=unit_defs,
         map_file=str(map_info.get("file", "")),
+        command_names=command_names,
         raw=raw,
     )
 

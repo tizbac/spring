@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "Sim/Units/CommandAI/Command.h"
@@ -53,6 +54,9 @@ public:
 
 	/// Called for every NETMSG_COMMAND order received from a player.
 	void OnCommand(int playerNum, const Command& command);
+
+	/// Called for LuaUI/AI unit commands (NETMSG_AICOMMAND*) with explicit units.
+	void OnCommandForUnits(int playerNum, const Command& command, const std::vector<int>& unitIds);
 
 	/// Called when the replay stream ended; flushes pending samples.
 	void OnGameEnd();
@@ -125,7 +129,7 @@ private:
 	static void WriteHeader(std::ofstream& out, int stride);
 	static void WriteSample(std::ofstream& out, const SampleRecord& sample);
 	static void WriteMapFile(const std::string& path);
-	static void WriteMetaJson(const std::string& path, const std::string& replayPath, const std::string& gameIdHex, int stride, const std::vector<unsigned char>& winners, const std::vector<PlayerWriter>& writers);
+	static void WriteMetaJson(const std::string& path, const std::string& replayPath, const std::string& gameIdHex, int stride, const std::vector<unsigned char>& winners, const std::vector<PlayerWriter>& writers, const std::unordered_map<int, std::string>& commandNames);
 
 	bool CapturePlayer(PlayerWriter& writer, PendingSample& pending, int frameNum);
 	void CaptureAll(int frameNum);
@@ -154,6 +158,7 @@ private:
 
 	std::vector<std::string> queuedReplays;
 	size_t queuedReplayIndex = 0;
+	std::unordered_map<int, std::string> commandNames;
 };
 
 extern CAIDataset aiDataset;

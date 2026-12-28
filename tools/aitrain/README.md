@@ -67,9 +67,10 @@ dataset/<replay-stem>/
 ```
 
 `meta.json` contains the replay path/game id, map dimensions/reference to
-`map.bin`, winning ally teams, player/team information, and unit-definition
+`map.bin`, winning ally teams, player/team information, unit-definition
 metadata (names, health, cost, attack, build power, movement/domain/factory,
-commander flag, etc.). `map.bin` stores the raw center heightmap and raw metal
+commander flag, etc.) and discovered `command_names` (command id -> description
+name). `map.bin` stores the raw center heightmap and raw metal
 distribution map for the replay map.
 
 Each sample captured for a player contains:
@@ -86,8 +87,11 @@ Each sample captured for a player contains:
   - flags: selected, can attack, being built, stunned, in LOS, in radar, builder;
   - own-unit active/queued commands (up to 3): command ids, morph flags, queue
     length, and the active command target kind/unit/position;
-- the `NETMSG_COMMAND` game commands received from that player during the
-  following stride interval (the same commands stored in the replay):
+- commands received from that player during the following stride interval:
+  both normal `NETMSG_COMMAND` orders and LuaUI orders arriving through
+  `NETMSG_AICOMMAND` / `NETMSG_AICOMMAND_TRACKED` / `NETMSG_AICOMMANDS`
+  (`Spring.GiveOrderToUnit*` and other Lua UI widgets):
+
   - command id (negative ids are build commands, `-unitDefId`);
   - options and up to 8 raw float params;
   - resolved target unit id and target position;
@@ -177,7 +181,9 @@ automatic bf16 AMP on CUDA (override with `--amp none/bf16/fp16`). `--device
 cpu` is still supported.
 
 The script prints a per-command-type sample count table (including `NOOP`
-target slots up to `--max-commands`) before training, and renders a per-batch
+target slots up to `--max-commands`) before training, showing command names
+from the extracted command descriptions / standard Spring command table along
+with `cmd:<id>` for unmatched custom commands, and renders a per-batch
 progress bar with running loss, batch rate and ETA for each training and
 validation pass. Because most decision frames have no commands, training caps
 no-command samples with `--max-noop-fraction` (default `0.5` = at most half of

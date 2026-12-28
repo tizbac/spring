@@ -863,7 +863,78 @@ class BatchProgress:
             self.stream.flush()
 
 
-def print_command_table(samples: Sequence[SampleIndex], command_vocab: Sequence[str], max_commands: int) -> None:
+STANDARD_COMMAND_NAMES: Dict[int, str] = {
+    0: "Stop",
+    1: "Insert",
+    2: "Remove",
+    5: "Wait",
+    6: "TimeWait",
+    7: "DeathWait",
+    8: "SquadWait",
+    9: "GatherWait",
+    10: "Move",
+    15: "Patrol",
+    16: "Fight",
+    20: "Attack",
+    21: "Area Attack",
+    25: "Guard",
+    35: "Group Select",
+    36: "Group Add",
+    37: "Group Clear",
+    40: "Repair",
+    45: "Fire State",
+    50: "Move State",
+    55: "Set Base",
+    60: "Internal",
+    65: "Self Destruct",
+    75: "Load Units",
+    76: "Load Onto",
+    80: "Unload Units",
+    81: "Unload Unit",
+    85: "On/Off",
+    90: "Reclaim",
+    95: "Cloak",
+    100: "Stockpile",
+    105: "Manual Fire",
+    110: "Restore",
+    115: "Repeat",
+    120: "Trajectory",
+    125: "Resurrect",
+    130: "Capture",
+    135: "Auto Repair Level",
+    145: "Idle Mode",
+    150: "Failed",
+}
+
+
+def command_display_name(token: str, games: Sequence[GameMeta]) -> str:
+    if token in (NOOP_TOKEN, BUILD_TOKEN, MORPH_TOKEN):
+        return token
+    if not token.startswith("cmd:"):
+        return token
+    try:
+        cmd_id = int(token[4:])
+    except ValueError:
+        return token
+    name = ""
+    for game in games:
+        candidate = game.command_names.get(cmd_id, "")
+        if candidate:
+            name = candidate
+            break
+    if not name:
+        name = STANDARD_COMMAND_NAMES.get(cmd_id, "")
+    if name and name != token:
+        return f"{name} ({token})"
+    return token
+
+
+def print_command_table(
+    samples: Sequence[SampleIndex],
+    command_vocab: Sequence[str],
+    max_commands: int,
+    games: Sequence[GameMeta] = (),
+) -> None:
     """Print the number of training command samples per command type."""
     counts: Counter = Counter()
     for sample in samples:
@@ -882,6 +953,7 @@ def print_command_table(samples: Sequence[SampleIndex], command_vocab: Sequence[
             rows.append((token, count))
     rows.append((NOOP_TOKEN, noop_count))
     rows.sort(key=lambda item: (-item[1], item[0]))
+    rows = [(command_display_name(token, games), count) for token, count in rows]
 
     cmd_width = max([len("Command type"), len("Total")] + [len(token) for token, _ in rows])
     count_width = max([len("Samples"), len(str(total_slots))] + [len(str(count)) for _, count in rows])
@@ -1212,7 +1284,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"(checkpoint epoch={resume_ckpt.get('epoch', 0)})"
             )
 
-    print_command_table(samples, command_vocab, args.max_commands)
+    print_command_table(samples, command_vocab, args.max_commands, games)
 
     train_indices, val_indices = split_samples(samples, args.val_fraction, args.seed)
     print(f"[aitrain] split: train={len(train_indices)} val={len(val_indices)}")

@@ -799,6 +799,12 @@ void CGame::ClientReadNet()
 						c.PushParam(param);
 					}
 
+					// LuaUnsyncedCtrl / LuaUI orders (SkirmishAI uses aiInstID < MAX_AIS)
+					if (aiInstID == MAX_AIS) {
+						std::vector<int> unitIds{unitID};
+						aiDataset.OnCommandForUnits(playerID, c, unitIds);
+					}
+
 					// command originating from SkirmishAI or LuaUnsyncedCtrl
 					selectedUnitsHandler.AINetOrder(unitID, aiTeamID, playerID, c);
 					AddTraffic(playerID, packetCode, dataLength);
@@ -878,10 +884,14 @@ void CGame::ClientReadNet()
 					// apply the "AI" commands (which actually originate from LuaUnsyncedCtrl)
 					if (pairwise) {
 						for (int16_t x = 0; x < std::min(unitCount, commandCount); ++x) {
+							std::vector<int> unitIds{unitIDs[x]};
+							aiDataset.OnCommandForUnits(playerID, commands[x], unitIds);
 							selectedUnitsHandler.AINetOrder(unitIDs[x], aiInstID, playerID, commands[x]);
 						}
 					} else {
 						for (int16_t c = 0; c < commandCount; c++) {
+							std::vector<int> unitIds(unitIDs.begin(), unitIDs.end());
+							aiDataset.OnCommandForUnits(playerID, commands[c], unitIds);
 							for (int16_t u = 0; u < unitCount; u++) {
 								selectedUnitsHandler.AINetOrder(unitIDs[u], aiInstID, playerID, commands[c]);
 							}

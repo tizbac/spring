@@ -315,7 +315,8 @@ void CAIDataset::WriteMetaJson(
 	const std::string& gameIdHex,
 	int stride,
 	const std::vector<unsigned char>& winners,
-	const std::vector<PlayerWriter>& playerWriters
+	const std::vector<PlayerWriter>& playerWriters,
+	const std::unordered_map<int, std::string>& commandNames
 ) {
 	std::ofstream out(path, std::ios::out | std::ios::trunc);
 
@@ -407,7 +408,20 @@ void CAIDataset::WriteMetaJson(
 		    << "}";
 	}
 
-	out << "\n  ]\n";
+	out << "\n  ],\n";
+	out << "  \"command_names\": {";
+	{
+		bool first = true;
+		for (const auto& entry: commandNames) {
+			if (entry.second.empty())
+				continue;
+			if (!first)
+				out << ", ";
+			first = false;
+			out << "\"" << entry.first << "\": \"" << JsonEscape(entry.second) << "\"";
+		}
+	}
+	out << "}\n";
 	out << "}\n";
 }
 
@@ -513,8 +527,9 @@ void CAIDataset::OnGameStart(const std::string& replayPath, CGameServer* server)
 		return;
 	}
 
+	commandNames.clear();
 	WriteMapFile(gameDir + "/map.bin");
-	WriteMetaJson(gameDir + "/meta.json", replayFile, gameId, sampleStride, winningAllyTeams, writers);
+	WriteMetaJson(gameDir + "/meta.json", replayFile, gameId, sampleStride, winningAllyTeams, writers, commandNames);
 
 	gameActive = true;
 	collecting = true;
@@ -697,6 +712,21 @@ void CAIDataset::OnCommand(int playerNum, const Command& command)
 {
 	if (!enabled || !gameActive || !collecting)
 		return;
+	if (playerNum < 0 || playerNum >= (int)selectedUnitsHandler.netSelected.size())
+		return;
+
+	// CSelectedUnitsHandler::NetOrder ignores orders without a selection.
+	const auto& selected = selectedUnitsHandler.netSelected[playerNum];
+	if (selected.empty())
+		return;
+
+	OnCommandForUnits(playerNum, command, selected);
+}
+
+void CAIDataset::OnCommandForUnits(int playerNum, const Command& command, const std::vector<int>& selected)
+{
+	if (!enabled || !gameActive || !collecting)
+		return;
 
 	if (playerNum < 0 || playerNum >= (int)playerToWriter.size())
 		return;
@@ -716,15 +746,8 @@ void CAIDataset::OnCommand(int playerNum, const Command& command)
 	if (player == nullptr || player->spectator)
 		return;
 
-	if (playerNum >= (int)selectedUnitsHandler.netSelected.size())
+	if (selected.empty())
 		return;
-
-	const auto& selected = selectedUnitsHandler.netSelected[playerNum];
-
-	if (selected.empty()) {
-		// CSelectedUnitsHandler::NetOrder ignores orders without a selection.
-		return;
-	}
 
 	CommandRecord rec;
 	rec.cmdId = command.GetID();
@@ -732,6 +755,23 @@ void CAIDataset::OnCommand(int playerNum, const Command& command)
 	rec.numParams = (uint8_t)std::min<unsigned int>(command.GetNumParams(), MAX_COMMAND_PARAMS);
 	if (CommandIsMorphForUnits(selected, rec.cmdId)) {
 		rec.flags |= 1;
+	}
+	if (commandNames.find(rec.cmdId) == commandNames.end()) {
+		for (const int unitId: selected) {
+			const CUnit* unit = unitHandler.GetUnit(unitId);
+			if (unit == nullptr || unit->commandAI == nullptr)
+				continue;
+			for (const SCommandDescription* desc: unit->commandAI->GetPossibleCommands()) {
+				if (desc == nullptr || desc->id != rec.cmdId)
+					continue;
+				const std::string& name = !desc->name.empty() ? desc->name : desc->action;
+				if (!name.empty())
+					commandNames[rec.cmdId] = name;
+				break;
+			}
+			if (commandNames.find(rec.cmdId) != commandNames.end())
+				break;
+		}
 	}
 
 	for (unsigned int i = 0; i < rec.numParams; ++i)
@@ -791,6 +831,8 @@ void CAIDataset::OnGameEnd()
 	FinalizePending();
 
 	LOG("[AIDataset] finished replay \"%s\"", replayFile.c_str());
+
+	WriteMetaJson(gameDir + "/meta.json", replayFile, gameId, sampleStride, winningAllyTeams, writers, commandNames);
 
 	for (const PlayerWriter& w: writers) {
 		LOG("[AIDataset]   player %d \"%s\": %llu samples, %llu commands",
