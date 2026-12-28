@@ -45,17 +45,25 @@ Options:
 - `--ai_extract_stride N`: capture state every N simulation frames (default 15 = 0.5 s).
 - `--ai_extract_max_frames N`: stop collecting after frame N (0 = full replay).
 - `--ai_extract_max_speed=false`: disable the max-speed replay driver.
+- `--ai-extract-all-players`: extract every active non-spectator player,
+  including losing players (default: winning ally team only).
 - `--only-local`: avoid binding network ports while replaying.
 
 While extracting, replay playback is driven as fast as the local client can
 consume simulation frames instead of sleeping in real time.
 
-### Winner filtering
+### Player filtering
 
-Only players on the winning ally team are extracted. Winner IDs come from the
-winners recorded in the replay's demo stats (`CDemoReader::GetWinningAllyTeams`
-after `LoadStats()`). Replays without recorded winners, or winning allies with
-no active non-spectator players, are skipped with a warning.
+By default only players on the winning ally team are extracted. Winner IDs
+come from the winners recorded in the replay's demo stats
+(`CDemoReader::GetWinningAllyTeams` after `LoadStats()`). Replays without
+recorded winners, or winning allies with no active non-spectator players, are
+skipped with a warning.
+
+Pass `--ai-extract-all-players` (or `--all-players` to `extract_dir.py` /
+`extract_replays.py`) to extract active losing players as well. Each player is
+marked with `"won": true/false` in `meta.json`; training still filters to
+winning players unless `--include-losing-players` is passed to `train.py`.
 
 ### Output layout
 
@@ -238,8 +246,8 @@ the transformer.
 
 Useful options: `--val-fraction`, `--seed`, `--batch-size`, `--workers`,
 `--prefetch-factor`, `--amp`, `--lr`, `--max-units`, `--max-commands`,
-`--history`, `--noop-weight`, `--device`, `--resume`, `--no-resume`,
-`--export-onnx`.
+`--history`, `--noop-weight`, `--include-losing-players`, `--device`,
+`--resume`, `--no-resume`, `--export-onnx`.
 
 ## 4. Export ONNX and run the AI in-game
 

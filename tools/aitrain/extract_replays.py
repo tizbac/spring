@@ -27,6 +27,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--stride", type=int, default=15, help="Sample every N simulation frames")
     parser.add_argument("--max-frames", type=int, default=0, help="Stop after N simulation frames (0 = all)")
     parser.add_argument("--no-max-speed", action="store_true", help="Keep real-time replay speed")
+    parser.add_argument("--all-players", action="store_true", help="Extract losing players too (default: winning ally team only)")
     parser.add_argument("--no-only-local", action="store_true", help="Allow network sockets while replaying")
     parser.add_argument("--engine-arg", action="append", default=[], help="Extra argument forwarded to spring-headless")
     args = parser.parse_args(argv)
@@ -53,6 +54,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"--ai_extract_max_frames={args.max_frames}",
         f"--ai-extract-max-speed={'false' if args.no_max_speed else 'true'}",
     ]
+    if args.all_players:
+        cmd.append("--ai-extract-all-players")
     cmd += args.engine_arg
     cmd += [str(Path(r).resolve()) for r in args.replays]
 

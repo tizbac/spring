@@ -168,6 +168,7 @@ DEFINE_string_EX(ai_extract_out, "ai-extract-out", "", "Extract imitation-learni
 DEFINE_int32    (ai_extract_stride, 15, "Sample replay game state every N simulation frames (default: 15 = 0.5 seconds)");
 DEFINE_int32    (ai_extract_max_frames, 0, "Stop extracting after this simulation frame (0 = full replay)");
 DEFINE_bool_EX  (ai_extract_max_speed, "ai-extract-max-speed", true, "Run replay playback without real-time throttling while extracting data");
+DEFINE_bool_EX  (ai_extract_all_players, "ai-extract-all-players", false, "Extract all active players, including losers (default: winning ally team only)");
 
 
 
@@ -489,7 +490,7 @@ void SpringApp::ParseCmdLine(int argc, char* argv[])
 	if (!inputFiles.empty())
 		inputFile = inputFiles[0];
 
-	aiDataset.Configure(FLAGS_ai_extract_out, FLAGS_ai_extract_stride, FLAGS_ai_extract_max_frames, FLAGS_ai_extract_max_speed);
+	aiDataset.Configure(FLAGS_ai_extract_out, FLAGS_ai_extract_stride, FLAGS_ai_extract_max_frames, FLAGS_ai_extract_max_speed, FLAGS_ai_extract_all_players);
 
 #ifndef _WIN32
 	if (!FLAGS_nocolor && (getenv("SPRING_NOCOLOR") == nullptr)) {

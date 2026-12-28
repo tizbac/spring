@@ -140,16 +140,17 @@ CAIDataset::~CAIDataset()
 	CloseAll();
 }
 
-void CAIDataset::Configure(const std::string& outDir, int stride, int maxFrame, bool runMaxSpeed)
+void CAIDataset::Configure(const std::string& outDir, int stride, int maxFrame, bool runMaxSpeed, bool allPlayers)
 {
 	outputRoot = FileSystem::StripTrailingSlashes(outDir);
 	sampleStride = std::max(1, stride);
 	maxFrames = std::max(0, maxFrame);
 	maxSpeed = runMaxSpeed;
+	extractAllPlayers = allPlayers;
 	enabled = !outputRoot.empty();
 
-	LOG("[AIDataset] configured: out=\"%s\" stride=%d maxFrames=%d maxSpeed=%d",
-		outputRoot.c_str(), sampleStride, maxFrames, int(maxSpeed));
+	LOG("[AIDataset] configured: out=\"%s\" stride=%d maxFrames=%d maxSpeed=%d allPlayers=%d",
+		outputRoot.c_str(), sampleStride, maxFrames, int(maxSpeed), int(extractAllPlayers));
 }
 
 void CAIDataset::SetQueuedReplays(std::vector<std::string> replays)
@@ -356,7 +357,7 @@ void CAIDataset::WriteMetaJson(
 		    << ", \"name\": \"" << JsonEscape(w.name)
 		    << "\", \"team\": " << w.team
 		    << ", \"ally_team\": " << w.allyTeam
-		    << ", \"won\": true"
+		    << ", \"won\": " << (w.won ? "true" : "false")
 		    << ", \"samples_file\": \"" << JsonEscape(w.relativeFile) << "\"}"
 		    << ((i + 1 < playerWriters.size()) ? "," : "") << "\n";
 	}
@@ -464,7 +465,7 @@ void CAIDataset::OnGameStart(const std::string& replayPath, CGameServer* server)
 
 	winningAllyTeams = demo->GetWinningAllyTeams();
 
-	if (winningAllyTeams.empty()) {
+	if (winningAllyTeams.empty() && !extractAllPlayers) {
 		LOG_L(L_WARNING, "[AIDataset] replay \"%s\" has no recorded winners; no winning-team data will be extracted", replayFile.c_str());
 		return;
 	}
@@ -483,13 +484,14 @@ void CAIDataset::OnGameStart(const std::string& replayPath, CGameServer* server)
 		const int allyTeam = teamHandler.AllyTeam(player->team);
 		const bool won = std::find(winningAllyTeams.begin(), winningAllyTeams.end(), (unsigned char)allyTeam) != winningAllyTeams.end();
 
-		if (!won)
+		if (!won && !extractAllPlayers)
 			continue;
 
 		PlayerWriter writer;
 		writer.playerNum = pnum;
 		writer.team = player->team;
 		writer.allyTeam = allyTeam;
+		writer.won = won;
 		writer.name = player->name;
 		writer.relativeFile = "player_" + std::to_string(pnum) + "_" + SanitizeName(player->name) + "/samples.bin";
 
@@ -515,15 +517,7 @@ void CAIDataset::OnGameStart(const std::string& replayPath, CGameServer* server)
 	pending.resize(writers.size());
 
 	if (writers.empty()) {
-		LOG_L(L_WARNING, "[AIDataset] replay \"%s\" has winners [%s] but no active winning-team players; extraction skipped",
-			replayFile.c_str(), [&]() {
-				std::string list;
-				for (size_t i = 0; i < winningAllyTeams.size(); ++i) {
-					if (i > 0) list += ",";
-					list += std::to_string((int)winningAllyTeams[i]);
-				}
-				return list;
-			}().c_str());
+		LOG_L(L_WARNING, "[AIDataset] replay \"%s\" has no active extractable players; extraction skipped", replayFile.c_str());
 		return;
 	}
 

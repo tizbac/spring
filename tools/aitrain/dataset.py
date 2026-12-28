@@ -437,7 +437,10 @@ def scan_samples_file(path: Path, meta: GameMeta) -> Tuple[List[SampleIndex], Se
     return indices, observed_tokens
 
 
-def build_index(data_roots: Sequence[os.PathLike | str]) -> Tuple[List[SampleIndex], Dict[str, int], List[str], List[GameMeta]]:
+def build_index(
+    data_roots: Sequence[os.PathLike | str],
+    include_losing: bool = False,
+) -> Tuple[List[SampleIndex], Dict[str, int], List[str], List[GameMeta]]:
     """Discover all games, players and samples, building global unit/command vocabularies.
 
     Returns (samples, unit_vocab, command_vocab_list, games).
@@ -461,7 +464,7 @@ def build_index(data_roots: Sequence[os.PathLike | str]) -> Tuple[List[SampleInd
 
     for game in games:
         for player in game.players:
-            if not player.won:
+            if not player.won and not include_losing:
                 continue
             path = game.game_dir / player.samples_file
             player_indices, seen = scan_samples_file(path, game)
@@ -526,8 +529,11 @@ def read_sample(index: SampleIndex) -> dict:
     return {"frame": int(frame), "resources": resources, "units": units, "commands": commands}
 
 
-def iter_sample_files(games: Iterable[GameMeta]) -> Iterator[Tuple[GameMeta, PlayerInfo, Path]]:
+def iter_sample_files(
+    games: Iterable[GameMeta],
+    include_losing: bool = False,
+) -> Iterator[Tuple[GameMeta, PlayerInfo, Path]]:
     for game in games:
         for player in game.players:
-            if player.won:
+            if player.won or include_losing:
                 yield game, player, game.game_dir / player.samples_file

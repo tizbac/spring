@@ -35,7 +35,7 @@ public:
 	CAIDataset() = default;
 	~CAIDataset();
 
-	void Configure(const std::string& outDir, int stride, int maxFrames, bool maxSpeed);
+	void Configure(const std::string& outDir, int stride, int maxFrames, bool maxSpeed, bool allPlayers = false);
 
 	bool IsEnabled() const { return enabled; }
 	bool IsMaxSpeed() const { return maxSpeed; }
@@ -110,6 +110,7 @@ private:
 		int playerNum = -1;
 		int team = -1;
 		int allyTeam = -1;
+		bool won = false;
 		std::string name;
 		std::string relativeFile;
 
@@ -139,6 +140,7 @@ private:
 private:
 	bool enabled = false;
 	bool maxSpeed = false;
+	bool extractAllPlayers = false;
 	bool gameActive = false;
 	bool collecting = false;
 	bool stopRequested = false;

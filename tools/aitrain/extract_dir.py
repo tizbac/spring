@@ -105,14 +105,18 @@ def validate_samples_file(path: Path) -> bool:
         return False
 
 
-def extraction_is_complete(out_root: Path, replay: Path) -> bool:
+def extraction_is_complete(out_root: Path, replay: Path, all_players: bool = False) -> bool:
     game_dir = game_dir_for(out_root, replay)
     marker = game_dir / ".extract_done.json"
 
     if marker.is_file():
         try:
             info = json.loads(marker.read_text(encoding="utf-8"))
-            if info.get("format") == EXTRACT_MARKER_FORMAT and Path(info.get("replay", "")) == replay.resolve():
+            if (
+                info.get("format") == EXTRACT_MARKER_FORMAT
+                and Path(info.get("replay", "")) == replay.resolve()
+                and bool(info.get("all_players", False)) == all_players
+            ):
                 return True
         except Exception:
             pass
@@ -123,7 +127,7 @@ def extraction_is_complete(out_root: Path, replay: Path) -> bool:
     if not meta_path.is_file():
         # Engine completed with no winners: empty directory is still a done game.
         if game_dir.is_dir() and not any(game_dir.iterdir()):
-            write_marker(out_root, replay)
+            write_marker(out_root, replay, all_players)
             return True
         return False
 
@@ -145,17 +149,18 @@ def extraction_is_complete(out_root: Path, replay: Path) -> bool:
         if not validate_samples_file(game_dir / samples_file):
             return False
 
-    write_marker(out_root, replay)
+    write_marker(out_root, replay, all_players)
     return True
 
 
-def write_marker(out_root: Path, replay: Path) -> None:
+def write_marker(out_root: Path, replay: Path, all_players: bool = False) -> None:
     game_dir = game_dir_for(out_root, replay)
     game_dir.mkdir(parents=True, exist_ok=True)
     st = replay.stat()
     info = {
         "format": EXTRACT_MARKER_FORMAT,
         "replay": str(replay.resolve()),
+        "all_players": bool(all_players),
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
         "completed_at": time.time(),
@@ -229,6 +234,8 @@ def build_engine_cmd(
         f"--ai_extract_max_frames={args.max_frames}",
         f"--ai-extract-max-speed={'false' if args.no_max_speed else 'true'}",
     ]
+    if args.all_players:
+        cmd.append("--ai-extract-all-players")
     cmd += args.engine_arg
     cmd.append(str(replay.resolve()))
     return cmd
@@ -261,6 +268,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--stride", type=int, default=15, help="Sample every N simulation frames (default: 15)")
     parser.add_argument("--max-frames", type=int, default=0, help="Stop each replay after N frames (0 = full replay)")
     parser.add_argument("--no-max-speed", action="store_true", help="Keep real-time replay speed")
+    parser.add_argument("--all-players", action="store_true", help="Extract losing players too (default: winning ally team only)")
     parser.add_argument("--no-only-local", action="store_true", help="Do not pass --only-local to the engine")
     parser.add_argument(
         "--extensions",
@@ -333,7 +341,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     skipped: List[Path] = []
     pending: List[Path] = []
     for replay in replays:
-        if extraction_is_complete(out_root, replay):
+        if extraction_is_complete(out_root, replay, args.all_players):
             skipped.append(replay)
         else:
             pending.append(replay)
@@ -394,7 +402,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 active_procs.pop(replay, None)
 
         if rc == 0:
-            write_marker(out_root, replay)
+            write_marker(out_root, replay, args.all_players)
         return replay, rc, ""
 
     def update_state(replay: Path) -> None:

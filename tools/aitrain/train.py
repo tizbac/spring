@@ -1097,6 +1097,11 @@ def run_epoch(model, loader, optimizer, device, args, command_weights, train: bo
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", nargs="+", required=True, help="Directories produced by --ai-extract-out")
+    parser.add_argument(
+        "--include-losing-players",
+        action="store_true",
+        help="Also train on losing players present in all-players extracted datasets",
+    )
     parser.add_argument("--out", default="checkpoints/aitrain", help="Checkpoint output directory")
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -1175,7 +1180,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16)) if device.type == "cuda" else None
     print(f"[aitrain] device={device} amp={amp_dtype} batch_size={args.batch_size} workers={args.workers}")
 
-    samples, unit_vocab, command_vocab, games = build_index(args.data)
+    samples, unit_vocab, command_vocab, games = build_index(
+        args.data, include_losing=args.include_losing_players,
+    )
     partial_count = sum(1 for s in samples if s.partial)
     print(f"[aitrain] found {len(games)} game(s), {len(samples)} sample(s), "
           f"{len(unit_vocab)} unit type token(s), {len(command_vocab)} command token(s)")
@@ -1239,8 +1246,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 1.0 if ud.can_attack else 0.0,
             ]
     for game in games:
-        players = ", ".join(f"{p.num}:{p.name}(team {p.team})" for p in game.players if p.won)
-        print(f"[aitrain]   game {game.name}: winning players = {players or 'none'}")
+        selected_players = [
+            p for p in game.players
+            if p.won or args.include_losing_players
+        ]
+        players = ", ".join(f"{p.num}:{p.name}(team {p.team})" for p in selected_players)
+        label = "players" if args.include_losing_players else "winning players"
+        print(f"[aitrain]   game {game.name}: {label} = {players or 'none'}")
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
