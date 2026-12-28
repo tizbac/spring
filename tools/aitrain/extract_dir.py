@@ -379,8 +379,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     procs_lock = threading.Lock()
     active_procs: Dict[Path, subprocess.Popen] = {}
+    state_lock = threading.Lock()
 
     def worker(replay: Path) -> Tuple[Path, int, str]:
+        with state_lock:
+            states[replay]["status"] = "running"
+            states[replay]["started"] = time.time()
+
         log_path = log_paths[replay]
         cmd = build_engine_cmd(engine, out_root, replay, runtime_dir, args)
         line = f"[aitrain] starting {replay.name}: {' '.join(cmd)}\n"
@@ -428,9 +433,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     def progress_fraction(replay: Path) -> float:
         st = states[replay]
-        if st["status"] == "done":
-            return 1.0
-        if st["status"] == "failed":
+        if st["status"] in ("done", "failed"):
             return 1.0
         total = st["total"]
         if total <= 0:
@@ -438,45 +441,116 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return min(0.995, max(0.0, st["frame"] / float(total)))
 
     is_tty = sys.stdout.isatty()
+    use_color = is_tty and not os.environ.get("NO_COLOR")
+
+    RESET = "\033[0m" if use_color else ""
+    BOLD = "\033[1m" if use_color else ""
+    DIM = "\033[2m" if use_color else ""
+    CYAN = "\033[36m" if use_color else ""
+    GREEN = "\033[32m" if use_color else ""
+    YELLOW = "\033[33m" if use_color else ""
+    BLUE = "\033[34m" if use_color else ""
+    MAGENTA = "\033[35m" if use_color else ""
+    RED = "\033[31m" if use_color else ""
+
+    def paint(text: str, color: str, bold: bool = False) -> str:
+        if not use_color:
+            return text
+        return f"{BOLD if bold else ''}{color}{text}{RESET}"
+
+    def colored_bar(fraction: float, width: int, plain: bool = False) -> str:
+        fraction = max(0.0, min(1.0, fraction))
+        filled = int(round(fraction * width))
+        if plain or not use_color:
+            return "[" + "#" * filled + "-" * (width - filled) + "]"
+        color = GREEN if fraction >= 0.99 else (BLUE if fraction >= 0.5 else CYAN)
+        return "[" + paint("█" * filled, color) + paint("░" * (width - filled), DIM + BLUE) + "]"
+
+    def format_elapsed(seconds: float) -> str:
+        seconds = max(0, int(seconds))
+        if seconds >= 3600:
+            return f"{seconds // 3600}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}"
+        return f"{seconds // 60}:{seconds % 60:02d}"
+
+    panel_state = {"lines": 0}
+    last_event = [""]
+    render_last_print = [0.0]
+
+    def status_stats():
+        done_ok = len(skipped) + sum(1 for r in pending if states[r]["status"] == "done")
+        failed_count = sum(1 for r in pending if states[r]["status"] == "failed")
+        running = [r for r in pending if states[r]["status"] == "running"]
+        queued = sum(1 for r in pending if states[r]["status"] in ("queued", "starting"))
+        progress = float(done_ok + failed_count)
+        for replay in pending:
+            status = states[replay]["status"]
+            if status == "running":
+                progress += progress_fraction(replay)
+        overall = progress / max(1, len(replays))
+        return overall, done_ok, failed_count, running, queued
+
+    def draw_panel(lines: List[str]) -> None:
+        out: List[str] = []
+        prev = panel_state["lines"]
+        if prev:
+            out.append(f"\033[{prev}A")
+        out.append("\r")
+        for line in lines:
+            out.append("\033[2K" + line + "\n")
+        out.append("\033[J")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+        panel_state["lines"] = len(lines)
 
     def render() -> None:
-        total_progress = 0.0
-        active_parts: List[str] = []
-        finished_count = len(skipped)
-        for replay in pending:
-            st = states[replay]
-            if st["status"] in ("done", "failed"):
-                total_progress += 1.0
-                finished_count += 1
-            else:
-                frac = progress_fraction(replay)
-                total_progress += frac
-                if st["status"] == "running":
-                    if st["total"] > 0:
-                        active_parts.append(f"{shorten(replay.stem, 22)} {frac * 100:3.0f}%")
-                    else:
-                        spinner = "|/-\\"[st["spinner"] % 4]
-                        st["spinner"] += 1
-                        active_parts.append(f"{shorten(replay.stem, 22)} {spinner}")
-        overall = total_progress / max(1, len(pending))
-        line = (
-            f"{render_bar(overall)} {overall * 100:5.1f}% "
-            f"done={finished_count}/{len(replays)} "
-            f"active={len(active_parts)}/{max(1, args.workers)}"
-        )
-        if active_parts:
-            line += " | " + " | ".join(active_parts)
+        overall, done_ok, failed_count, running, queued = status_stats()
+        elapsed = time.time() - t0
         if is_tty:
-            sys.stdout.write("\r\033[2K" + line)
-            sys.stdout.flush()
+            cols = shutil.get_terminal_size((100, 30)).columns
+            header = (
+                f"{paint('[aitrain]', CYAN, bold=True)} "
+                f"{colored_bar(overall, 28)} {paint(f'{overall * 100:5.1f}%', GREEN if overall >= 1.0 else CYAN, bold=True)} "
+                f"| {paint(f'done {done_ok}/{len(replays)}', GREEN)} "
+                f"| {paint(f'running {len(running)}/{max(1, args.workers)}', YELLOW)} "
+                f"| {DIM}queued {queued}{RESET} "
+                f"| {paint(f'failed {failed_count}', RED if failed_count else DIM)} "
+                f"| {DIM}elapsed {format_elapsed(elapsed)}{RESET}"
+            )
+            lines = [header]
+            name_width = max(14, min(42, cols - 72))
+            for replay in running:
+                st = states[replay]
+                frac = progress_fraction(replay)
+                spinner = "◐◓◑◒"[st["spinner"] % 4] if use_color else "|/-\\"[st["spinner"] % 4]
+                st["spinner"] += 1
+                total = st["total"]
+                if total > 0:
+                    progress_text = f"{paint(colored_bar(frac, 16), CYAN)} {frac * 100:5.1f}% {st['frame']:>7d}/{total:<7d}"
+                else:
+                    progress_text = f"{paint(colored_bar(0.0, 16), CYAN)} {DIM}frame {st['frame']:>7d}{RESET}"
+                job_elapsed = time.time() - st["started"]
+                lines.append(
+                    f"  {paint(spinner, CYAN, bold=True)} {paint(shorten(replay.stem, name_width), BOLD)} "
+                    f"{progress_text} {DIM}{format_elapsed(job_elapsed)}{RESET}"
+                )
+            if not running and queued == 0:
+                if failed_count:
+                    lines.append(f"  {paint('✗', RED, bold=True)} {paint(f'{failed_count} replay(s) failed', RED)}")
+                else:
+                    lines.append(f"  {paint('✓', GREEN, bold=True)} {paint('all replays complete', GREEN)}")
+            elif last_event[0]:
+                lines.append(f"  {DIM}{last_event[0]}{RESET}")
+            draw_panel(lines)
         else:
-            # Keep non-TTY logs readable; update on completion/periodically.
             now = time.time()
-            if now - render.last_print >= 10.0:
+            if now - render_last_print[0] >= 10.0:
+                line = (
+                    f"[aitrain] {colored_bar(overall, 24, plain=True)} {overall * 100:5.1f}% "
+                    f"done={done_ok}/{len(replays)} running={len(running)}/{max(1, args.workers)} "
+                    f"queued={queued} failed={failed_count} elapsed={format_elapsed(elapsed)}"
+                )
                 print(line, flush=True)
-                render.last_print = now
-
-    render.last_print = 0.0
+                render_last_print[0] = now
 
     failed: List[Tuple[Path, int, str]] = []
     done_count = 0
@@ -484,18 +558,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers))
     futures: Dict[concurrent.futures.Future, Path] = {}
 
+    def handle_completion(replay: Path, rc: int, err: str) -> None:
+        nonlocal done_count
+        st = states[replay]
+        if rc == 0:
+            st["status"] = "done"
+            st["frame"] = st["total"]
+            done_count += 1
+            last_event[0] = f"last: done {replay.name}"
+            if not is_tty:
+                print(f"[aitrain] done {replay.name} ({done_count}/{len(pending)} pending, "
+                      f"{time.time() - t0:.1f}s total)", flush=True)
+        else:
+            st["status"] = "failed"
+            failed.append((replay, rc, err))
+            last_event[0] = f"last: FAILED {replay.name} rc={rc}"
+            if not is_tty:
+                print(f"[aitrain] FAILED {replay.name} rc={rc} {err}", flush=True)
+                log_path = log_paths[replay]
+                try:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+                    for line in tail:
+                        print(f"  {line}", flush=True)
+                except Exception:
+                    pass
+
     try:
         for replay in pending:
-            st = states[replay]
-            st["status"] = "running"
-            st["started"] = time.time()
-            fut = executor.submit(worker, replay)
-            futures[fut] = replay
+            states[replay]["status"] = "queued"
+            futures[executor.submit(worker, replay)] = replay
 
         render()
         while futures:
-            timeout = 0.25 if is_tty else 0.5
-            done, _ = concurrent.futures.wait(futures.keys(), timeout=timeout, return_when=concurrent.futures.FIRST_COMPLETED)
+            timeout = 0.2 if is_tty else 0.5
+            done, _ = concurrent.futures.wait(
+                futures.keys(), timeout=timeout, return_when=concurrent.futures.FIRST_COMPLETED
+            )
             for replay in pending:
                 if states[replay]["status"] == "running":
                     update_state(replay)
@@ -505,33 +603,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     _replay, rc, err = fut.result()
                 except Exception as exc:
                     rc, err = 1, str(exc)
-                st = states[replay]
-                if rc == 0:
-                    st["status"] = "done"
-                    st["frame"] = st["total"]
-                    done_count += 1
-                    if is_tty:
-                        sys.stdout.write("\r\033[2K")
-                    print(f"[aitrain] done {replay.name} ({done_count}/{len(pending)} pending, "
-                          f"{time.time() - t0:.1f}s total)", flush=True)
-                else:
-                    st["status"] = "failed"
-                    failed.append((replay, rc, err))
-                    if is_tty:
-                        sys.stdout.write("\r\033[2K")
-                    print(f"[aitrain] FAILED {replay.name} rc={rc} {err}", flush=True)
-                    log_path = log_paths[replay]
-                    try:
-                        tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
-                        for line in tail:
-                            print(f"  {line}", flush=True)
-                    except Exception:
-                        pass
+                handle_completion(replay, rc, err)
                 render()
             if not done:
                 render()
-        if is_tty:
-            sys.stdout.write("\n")
     except KeyboardInterrupt:
         if is_tty:
             sys.stdout.write("\n")
@@ -548,7 +623,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         executor.shutdown(wait=True)
 
     if not is_tty:
-        # Final status line even if the periodic printer did not fire.
+        render_last_print[0] = 0.0
         render()
 
     elapsed = time.time() - t0
